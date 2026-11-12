@@ -11,7 +11,7 @@ It is the downstream half of the [Cross-Repository CI Relay (CRCR)](https://gith
 How it fits together:
 
 - **Nightly and on demand.** A nightly run builds the tip of `main` of `pytorch/pytorch`. A manual run can build any upstream commit by entering its SHA. This path needs neither the CRCR GitHub App nor an allowlist entry.
-- **From upstream pull requests.**The CRCR integration forwards upstream pull request events to this repository through `repository_dispatch`. Pull requests opt in to CI by carrying the  `ciflow/crcr/rocm-windows-ci` label.
+- **From upstream pull requests.** The CRCR integration forwards upstream pull request events to this repository through `repository_dispatch`. Pull requests opt in to CI by carrying the  `ciflow/crcr/rocm-windows-ci` label.
 - **Trust level.** The repository starts at CRCR level L1: events are forwarded here, and nothing is reported back to PyTorch.
 
 ## Status
