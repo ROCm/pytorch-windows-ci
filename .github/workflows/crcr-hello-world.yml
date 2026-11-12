@@ -1,0 +1,70 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# CRCR hello world.
+#
+# Receives the repository_dispatch events that the Cross-Repo CI Relay (CRCR) sends when a pull
+# request is opened, reopened, updated or closed in pytorch/pytorch, and prints the event. The job
+# only runs for a pull request that carries the label ciflow/crcr/rocm-windows-ci (and is not
+# closed). It builds and tests nothing, and reports nothing back (this repository is at L1).
+#
+# Push events are not handled: commits to main are covered by the nightly build, not by the relay.
+# Every upstream pull request event starts a run of this workflow (a repository_dispatch trigger
+# cannot filter on a label), but the job is skipped unless the label is on the pull request.
+#
+# A repository_dispatch workflow only runs from the default branch (main).
+# It can also be tested without the relay by sending a dispatch event by hand:
+#   echo '{"event_type":"pull_request","client_payload":{"event_type":"pull_request","delivery_id":"manual-test","payload":{"action":"opened","pull_request":{"number":1,"head":{"sha":"0000000000000000000000000000000000000000"},"labels":[{"name":"ciflow/crcr/rocm-windows-ci"}]},"repository":{"full_name":"pytorch/pytorch"}}}}' | gh api repos/ROCm/pytorch-windows-ci/dispatches --input -
+
+name: CRCR hello world
+
+on:
+  repository_dispatch:
+    types:
+      - pull_request
+
+run-name: >-
+  CRCR hello world -
+  ${{ github.event.client_payload.event_type || github.event.action }}
+  ${{ github.event.client_payload.payload.pull_request.number && format('PR #{0}', github.event.client_payload.payload.pull_request.number) || '' }}
+  ${{ github.event.client_payload.payload.action }}
+
+# One run per PyTorch PR: a newer event for the same PR cancels the older one.
+concurrency:
+  group: crcr-hello-${{ github.event.client_payload.payload.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hello:
+    name: Print the CRCR event
+    if: >-
+      github.event.client_payload.event_type == 'pull_request' &&
+      github.event.client_payload.payload.action != 'closed' &&
+      contains(github.event.client_payload.payload.pull_request.labels.*.name,
+      'ciflow/crcr/rocm-windows-ci')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # The event values go through environment variables, never straight into the shell
+      # command, because they come from another repository.
+      - name: Print the event
+        env:
+          DISPATCH_TYPE: ${{ github.event.action }}
+          EVENT_TYPE: ${{ github.event.client_payload.event_type }}
+          PAYLOAD_ACTION: ${{ github.event.client_payload.payload.action }}
+          PR_NUMBER: ${{ github.event.client_payload.payload.pull_request.number }}
+          HEAD_SHA: ${{ github.event.client_payload.payload.pull_request.head.sha }}
+          UPSTREAM_REPO: ${{ github.event.client_payload.payload.repository.full_name }}
+          DELIVERY_ID: ${{ github.event.client_payload.delivery_id }}
+        run: |
+          echo "CRCR hello world: the relay reached ${GITHUB_REPOSITORY}"
+          echo "dispatch type : ${DISPATCH_TYPE}"
+          echo "event type    : ${EVENT_TYPE}"
+          echo "action        : ${PAYLOAD_ACTION}"
+          echo "upstream repo : ${UPSTREAM_REPO}"
+          echo "delivery id   : ${DELIVERY_ID}"
+          echo "PR number     : ${PR_NUMBER}"
+          echo "PR head sha   : ${HEAD_SHA}"
