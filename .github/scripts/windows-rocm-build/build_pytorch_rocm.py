@@ -61,9 +61,6 @@ WINDOWS_PRELOADS = [
     "rocm-openblas",
 ]
 
-# GPU architectures for which PyTorch's flash attention (aotriton) is built.
-AOTRITON_ARCH_PREFIXES = ("gfx90a", "gfx942", "gfx950", "gfx11", "gfx12")
-
 DRY_RUN = False
 
 
@@ -178,14 +175,9 @@ def compute_version(source_dir, sdk_version):
     return f"{base}+{local}"
 
 
-def flash_attention_on(arch_list):
-    return any(a.startswith(AOTRITON_ARCH_PREFIXES) for a in arch_list)
-
-
 def build_env(args, rocm_root, rocm_bin, rocm_cmake, version, sdk_version):
     arch = args.rocm_arch.replace(",", ";")
     llvm_bin = rocm_root / "lib" / "llvm" / "bin"
-    flash = "ON" if flash_attention_on(arch.split(";")) else "OFF"
     env = {
         "PYTHONUTF8": "1",
         # --- where ROCm is
@@ -201,8 +193,10 @@ def build_env(args, rocm_root, rocm_bin, rocm_cmake, version, sdk_version):
         "USE_NUMA": "OFF",
         "USE_GLOO": "ON",
         "USE_KINETO": os.environ.get("USE_KINETO", "OFF"),
-        "USE_FLASH_ATTENTION": flash,
-        "USE_MEM_EFF_ATTENTION": flash,
+        # Flash attention (aotriton) is assumed on: this workflow builds only gfx1200 and
+        # gfx1201. Turn it off here if a target that cannot build it is ever added.
+        "USE_FLASH_ATTENTION": "ON",
+        "USE_MEM_EFF_ATTENTION": "ON",
         "BUILD_TEST": "0",
         # --- compiler: ROCm's clang in MSVC-compatible mode, MSVC environment already active
         "DISTUTILS_USE_SDK": "1",
@@ -261,6 +255,34 @@ def copy_dll(src, dest_dir, what):
         shutil.copy2(src, dest_dir)
 
 
+# Folders of the Visual Studio redistributable tree whose copy of libomp must not be shipped:
+# debug_nonredist holds the debug runtime (Microsoft does not allow redistributing it), and
+# onecore holds the variant for OneCore-based systems.
+NON_RETAIL_REDIST_DIRS = {"debug_nonredist", "onecore"}
+
+
+def find_retail_libomp(redist):
+    """Returns the release (retail) LLVM OpenMP runtime in the Visual Studio redistributable tree:
+    <redist>/x64/Microsoft.VC<toolset>.OpenMP.LLVM/libomp140.x86_64.dll"""
+    found = sorted(redist.rglob("libomp140.x86_64.dll"))
+    retail = []
+    for path in found:
+        parts = {part.lower() for part in path.relative_to(redist).parts}
+        if NON_RETAIL_REDIST_DIRS & parts:
+            continue
+        if path.parent.name.lower().endswith(".openmp.llvm") and (
+            path.parent.parent.name.lower() == "x64"
+        ):
+            retail.append(path)
+    if not retail:
+        listing = "\n  ".join(str(path) for path in found) or "(none)"
+        raise RuntimeError(
+            f"no release libomp140.x86_64.dll under {redist} (debug_nonredist and onecore "
+            f"are skipped). Found:\n  {listing}"
+        )
+    return retail[0]
+
+
 def copy_runtime_dlls(source_dir):
     lib = source_dir / "torch" / "lib"
     # OpenMP: torch_cpu.dll needs it. MSVC's copy is used because MSVC is active.
@@ -269,10 +291,8 @@ def copy_runtime_dlls(source_dir):
         raise RuntimeError(
             "VCToolsRedistDir is not set: run from an activated Visual Studio environment"
         )
-    omp = sorted(Path(redist).rglob("libomp140.x86_64.dll"))
-    if not omp:
-        raise RuntimeError(f"libomp140.x86_64.dll not found under {redist}")
-    copy_dll(omp[0], lib, "libomp")
+    omp = find_retail_libomp(Path(redist))
+    copy_dll(omp, lib, "libomp")
     # libuv: needed at run time by torch.distributed (Gloo). Optional.
     libuv_root = os.environ.get("libuv_ROOT", "")
     if libuv_root:

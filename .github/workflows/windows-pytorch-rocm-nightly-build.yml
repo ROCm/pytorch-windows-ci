@@ -8,7 +8,8 @@
 #   - cron: builds the tip of main of pytorch/pytorch when the run starts. The time is the one
 #     pytorch/crcr-test uses for its nightly job: about 30 minutes after PyTorch updates its
 #     own nightly branch (08:00 UTC).
-#   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of main when
+#   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
+#     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
 #     it is empty.
 # How it builds:
 #   - the PyTorch source is cloned with plain git
@@ -28,8 +29,15 @@ on:
     - cron: "30 8 * * *"  # daily at 08:30 UTC
   workflow_dispatch:
     inputs:
+      pytorch_repository:
+        description: GitHub repository to build.
+        type: choice
+        options:
+          - "pytorch/pytorch"
+          - "ROCm/pytorch"
+        default: "pytorch/pytorch"
       sha:
-        description: "Commit SHA (40 characters) of pytorch_repository to build. Leave empty for the tip of main."
+        description: "Commit SHA (40 characters) of pytorch_repository to build. Leave empty for the tip of its default branch."
         type: string
         required: false
         default: ""
@@ -37,21 +45,20 @@ on:
         description: GPU targets to build for, separated by semicolons.
         type: string
         default: "gfx1200;gfx1201"
-      pytorch_repository:
-        description: GitHub repository to build (owner/name).
-        type: string
-        default: "pytorch/pytorch"
       python_version:
         description: Python version.
         type: string
         default: "3.12"
       rocm_version:
-        description: ROCm SDK package version to install and build against (must exist on the index).
+        description: ROCm SDK package version to install and build against (must exist on the index chosen below).
         type: string
         default: "10.1.0"
       rocm_index_url:
-        description: pip index that serves the rocm packages.
-        type: string
+        description: pip index that serves the rocm packages (stable or nightly).
+        type: choice
+        options:
+          - "https://stable.repo.amd.com/rocm/whl-next/"
+          - "https://nightly.repo.amd.com/rocm/whl-next/"
         default: "https://stable.repo.amd.com/rocm/whl-next/"
       max_jobs:
         description: Maximum parallel compile jobs (the R9700 VM has about 32 GB RAM).
@@ -65,7 +72,7 @@ on:
 run-name: >-
   Windows PyTorch ROCm nightly build -
   ${{ github.event_name == 'schedule' && 'cron' || 'manual' }}
-  (${{ inputs.sha || 'main tip' }}, ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }})
+  (${{ inputs.pytorch_repository || 'pytorch/pytorch' }} ${{ inputs.sha || 'default branch tip' }}, ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }})
 
 # One Windows build or test at a time; a new run waits instead of cancelling.
 concurrency:
@@ -95,11 +102,22 @@ jobs:
             SHA="${INPUT_SHA}"
             echo "Using the SHA given as input: ${SHA}"
           else
+            # The default branch differs per repository: main for pytorch/pytorch, develop for
+            # ROCm/pytorch (whose main branch is old).
+            API="https://api.github.com/repos/${PYTORCH_REPOSITORY}"
+            BRANCH=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API}" | jq -r '.default_branch')
+            if [ -z "${BRANCH}" ] || [ "${BRANCH}" = "null" ]; then
+              echo "::error::Could not read the default branch of ${PYTORCH_REPOSITORY}"
+              exit 1
+            fi
             SHA=$(curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${PYTORCH_REPOSITORY}/commits/main" | jq -r '.sha')
-            echo "Tip of main of ${PYTORCH_REPOSITORY}: ${SHA}"
+              "${API}/commits/${BRANCH}" | jq -r '.sha')
+            echo "Tip of ${BRANCH} of ${PYTORCH_REPOSITORY}: ${SHA}"
           fi
           if ! [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Not a 40-character commit SHA: '${SHA}'"
