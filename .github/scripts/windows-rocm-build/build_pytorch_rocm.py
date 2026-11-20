@@ -255,32 +255,33 @@ def copy_dll(src, dest_dir, what):
         shutil.copy2(src, dest_dir)
 
 
-# Folders of the Visual Studio redistributable tree whose copy of libomp must not be shipped:
-# debug_nonredist holds the debug runtime (Microsoft does not allow redistributing it), and
-# onecore holds the variant for OneCore-based systems.
-NON_RETAIL_REDIST_DIRS = {"debug_nonredist", "onecore"}
+def find_libomp(redist):
+    """Returns (path, is_release) for the x64 LLVM OpenMP runtime in the Visual Studio
+    redistributable tree: <redist>/x64/Microsoft.VC<toolset>.OpenMP.LLVM/libomp140.x86_64.dll
 
-
-def find_retail_libomp(redist):
-    """Returns the release (retail) LLVM OpenMP runtime in the Visual Studio redistributable tree:
-    <redist>/x64/Microsoft.VC<toolset>.OpenMP.LLVM/libomp140.x86_64.dll"""
+    The release copy is preferred. The onecore variant is never used. The copy under
+    debug_nonredist is the fallback: Visual Studio Build Tools may ship no other one (the
+    runners used here have only that), and Microsoft does not allow redistributing it.
+    """
     found = sorted(redist.rglob("libomp140.x86_64.dll"))
-    retail = []
+    release, debug = [], []
     for path in found:
         parts = {part.lower() for part in path.relative_to(redist).parts}
-        if NON_RETAIL_REDIST_DIRS & parts:
-            continue
-        if path.parent.name.lower().endswith(".openmp.llvm") and (
+        in_openmp_dir = path.parent.name.lower().endswith(".openmp.llvm") and (
             path.parent.parent.name.lower() == "x64"
-        ):
-            retail.append(path)
-    if not retail:
-        listing = "\n  ".join(str(path) for path in found) or "(none)"
-        raise RuntimeError(
-            f"no release libomp140.x86_64.dll under {redist} (debug_nonredist and onecore "
-            f"are skipped). Found:\n  {listing}"
         )
-    return retail[0]
+        if not in_openmp_dir or "onecore" in parts:
+            continue
+        (debug if "debug_nonredist" in parts else release).append(path)
+    if release:
+        return release[0], True
+    if debug:
+        return debug[0], False
+    listing = "\n  ".join(str(path) for path in found) or "(none)"
+    raise RuntimeError(
+        f"no x64 libomp140.x86_64.dll (release or debug_nonredist) under {redist}. "
+        f"Found:\n  {listing}"
+    )
 
 
 def copy_runtime_dlls(source_dir):
@@ -291,7 +292,14 @@ def copy_runtime_dlls(source_dir):
         raise RuntimeError(
             "VCToolsRedistDir is not set: run from an activated Visual Studio environment"
         )
-    omp = find_retail_libomp(Path(redist))
+    omp, is_release = find_libomp(Path(redist))
+    if not is_release:
+        # GitHub shows ::warning:: lines as an annotation on the run.
+        print(
+            "::warning::libomp140.x86_64.dll comes from debug_nonredist: this Visual Studio "
+            "has no release copy. Microsoft does not allow redistributing it, so the wheel is "
+            "for CI testing only and must not be published."
+        )
     copy_dll(omp, lib, "libomp")
     # libuv: needed at run time by torch.distributed (Gloo). Optional.
     libuv_root = os.environ.get("libuv_ROOT", "")
