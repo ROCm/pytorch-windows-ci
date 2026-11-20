@@ -80,16 +80,18 @@ on:
         default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
 
 run-name: >-
-  Windows PyTorch ROCm nightly build -
+  Windows PyTorch ROCm build -
   ${{ github.event_name == 'schedule' && 'cron' || (github.event_name == 'repository_dispatch' && format('CRCR PR #{0} {1}', github.event.client_payload.payload.pull_request.number, github.event.client_payload.payload.action) || 'manual') }}
   (${{ inputs.pytorch_repository || 'pytorch/pytorch' }} ${{ inputs.sha || github.event.client_payload.payload.pull_request.head.sha || 'default branch tip' }}, ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }})
 
-# Cron and manual runs: one Windows build at a time, a new run waits instead of cancelling.
-# CRCR runs: one run per pull request; a newer event for the same pull request (a new commit,
-# or the pull request being closed) cancels the one in progress.
+# Same pattern as upstream PyTorch's workflows (for example periodic-rocm-mi200.yml): the group is
+# built from the workflow name, the pull request number (or the branch for other events), a unique
+# run id for manual runs (they never cancel or get cancelled), and a flag for scheduled runs. A
+# newer event for the same pull request (a new commit, or the pull request being closed) cancels
+# the run in progress.
 concurrency:
-  group: windows-pytorch-rocm-${{ github.event_name == 'repository_dispatch' && format('pr-{0}', github.event.client_payload.payload.pull_request.number) || 'scheduled-or-manual' }}
-  cancel-in-progress: ${{ github.event_name == 'repository_dispatch' }}
+  group: ${{ github.workflow }}-${{ github.event.client_payload.payload.pull_request.number || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
