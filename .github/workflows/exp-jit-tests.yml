@@ -136,6 +136,12 @@ jobs:
         run: |
           python -m pip install pytest pytest-timeout pytest-xdist expecttest hypothesis ninja numpy psutil
           python -m pip install -r "${TEST_SOURCE_DIR}/.ci/docker/requirements-ci.txt"
+          # requirements-ci.txt only says redis>=4.0.0, which installs redis 8.2.0. Its connection.py
+          # has `frozenset(("c", "C", b"c", b"C"))` (bytes and str mixed), which raises BytesWarning
+          # when the module is imported by python -bb, the way run_test.py starts the tests. That
+          # failed every test that imports torch._inductor in its setup (first run of this
+          # experiment). redis 7.1.0 does not have the line.
+          python -m pip install "redis==7.1.0"
 
       - name: GPU smoke check
         timeout-minutes: 10
@@ -179,6 +185,22 @@ jobs:
           fi
           "${LLVM_BIN}/clang-cl.exe" --version
 
+      # In the first experiment run the clang-cl variant skipped the 7 TestMemPool tests with
+      # "CUDA not available", although the smoke check above had found the GPU. This step repeats
+      # the check after the compiler settings, so a lost GPU shows up here and stops the job.
+      - name: GPU check in the test environment
+        timeout-minutes: 5
+        run: |
+          python - <<'PY'
+          import os, torch
+          print("variant:", os.environ["VARIANT"])
+          for name in ("CC", "CXX", "HIP_CLANG_PATH", "HIP_DEVICE_LIB_PATH", "ROCM_PATH", "ROCM_HOME", "HIP_VISIBLE_DEVICES", "HIP_PATH"):
+              print(f"  {name}={os.environ.get(name, '<unset>')}")
+          print("torch.cuda.is_available():", torch.cuda.is_available())
+          assert torch.cuda.is_available(), "the GPU is not visible to torch in this environment"
+          print("device:", torch.cuda.get_device_name(0))
+          PY
+
       - name: Run the JIT extension tests
         timeout-minutes: 30
         run: |
@@ -203,6 +225,13 @@ jobs:
             -k "test_multi_grad_all_hooks" \
             --timeout 900 --continue-on-collection-errors || rc_autograd=$?
           echo "exit codes: test_cuda=${rc_cuda} test_autograd=${rc_autograd}"
+          # Both runs always finish before this check, so one failure does not hide the other.
+          # (In the first experiment run this step ended with the echo above, so a job was green
+          # although tests had failed.)
+          if [ "${rc_cuda}" -ne 0 ] || [ "${rc_autograd}" -ne 0 ]; then
+            echo "::error::at least one of the test runs failed"
+            exit 1
+          fi
 
       - name: Result of each of the 8 tests
         if: always()
