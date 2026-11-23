@@ -1,0 +1,241 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# TEMPORARY EXPERIMENT. Lives only on the branch exp-jit-tests; do not merge, delete the branch when done.
+#
+# The JIT experiment (run 45247530615) showed that the 8 tests that JIT-compile a C++ extension pass
+# with rocm[devel] expanded plus the MSVC environment and the ROCm SDK's clang-cl as CC/CXX, and fail
+# without the compiler settings. This runs the five suites in that environment, on the wheel of the
+# earlier build (run 44648771899, PyTorch commit 7f24a19c), to get the new baseline: which tests
+# still fail once those 8 are fixed. Expected: the 3 TestAmdSmiImport tests (Linux-only).
+
+name: EXPERIMENT full tests
+
+on:
+  push:
+    branches:
+      - exp-jit-tests
+    paths:
+      - .github/workflows/exp-full-tests.yml
+
+permissions:
+  contents: read
+  # Downloading the wheel of an earlier run lists that run's artifacts, which needs actions: read.
+  actions: read
+
+jobs:
+  full-tests:
+    name: Five suites
+    runs-on: ["self-hosted", "Windows", "xsj-dispatch", "radeon-r9700"]
+    timeout-minutes: 150
+    env:
+      PYTHON_VERSION: "3.12"
+      WHEEL_RUN_ID: "44648771899"
+      ROCM_VERSION: "10.1.0"
+      ROCM_INDEX_URL: "https://stable.repo.amd.com/rocm/whl-next/"
+      TEST_DEVICE_EXTRAS: "device-gfx1200,device-gfx1201"
+      TEST_SOURCE_DIR: C:/pytorch
+      OPENBLAS_NUM_THREADS: "1"
+      PYTORCH_NUM_PYTEST_RERUNS: "2"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Enable git long paths (if git is installed)
+        shell: powershell
+        run: |
+          if (Get-Command git -ErrorAction SilentlyContinue) {
+            git config --global core.longpaths true
+            'core.longpaths set'
+          } else {
+            'git is not installed yet: the checkout will use the REST API'
+          }
+
+      - name: Checkout the setup script (this repository, sparse)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/windows-build-env
+          sparse-checkout-cone-mode: true
+
+      - name: Install missing tools
+        shell: powershell
+        run: |
+          & ./.github/scripts/windows-build-env/setup-build-env.ps1 -SkipPython
+          if ($LASTEXITCODE -ne 0) { throw "setup-build-env.ps1 exited with $LASTEXITCODE" }
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download the wheel of the earlier build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytorch-rocm-windows-wheels-py${{ env.PYTHON_VERSION }}
+          path: wheels
+          run-id: ${{ env.WHEEL_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Set up virtual environment, install the wheel and the ROCm packages, expand devel
+        timeout-minutes: 25
+        run: |
+          ls -l wheels
+          TORCH_WHEEL="$(ls wheels/torch-*.whl | head -n 1)"
+          VENV_DIR="${RUNNER_TEMP}/venv-${GITHUB_RUN_ID}"
+          python -m venv "${VENV_DIR}"
+          echo "VENV_DIR=${VENV_DIR}" >> "$GITHUB_ENV"
+          echo "VIRTUAL_ENV=$(cygpath -w "${VENV_DIR}")" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "${VENV_DIR}/Scripts")" >> "$GITHUB_PATH"
+          VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+          "${VENV_PYTHON}" -m pip install --upgrade pip
+          echo "Installing ${TORCH_WHEEL} and rocm[libraries,devel,${TEST_DEVICE_EXTRAS}]==${ROCM_VERSION}"
+          "${VENV_PYTHON}" -m pip install --no-cache-dir \
+            "${TORCH_WHEEL}" "rocm[libraries,devel,${TEST_DEVICE_EXTRAS}]==${ROCM_VERSION}" \
+            --extra-index-url "${ROCM_INDEX_URL}"
+          "${VENV_PYTHON}" -m rocm_sdk --help
+          "${VENV_PYTHON}" -m rocm_sdk init
+          "${VENV_PYTHON}" -m pip list
+
+      # The test files must match the wheel: the commit the wheel reports.
+      - name: Checkout PyTorch test sources
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          WHEEL_SHA="$(cd "${RUNNER_TEMP}" && python -c 'import torch; print(torch.version.git_version)')"
+          echo "Installed wheel reports git version: ${WHEEL_SHA}"
+          rm -rf "${TEST_SOURCE_DIR}"
+          mkdir -p "${TEST_SOURCE_DIR}"
+          cd "${TEST_SOURCE_DIR}"
+          git init --initial-branch=main
+          git config advice.detachedHead false
+          git remote add origin "https://github.com/pytorch/pytorch.git"
+          git fetch --depth 1 origin "${WHEEL_SHA}"
+          git checkout FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Install test requirements
+        run: |
+          python -m pip install pytest pytest-timeout pytest-xdist expecttest hypothesis ninja numpy psutil
+          python -m pip install -r "${TEST_SOURCE_DIR}/.ci/docker/requirements-ci.txt"
+          # requirements-ci.txt only says redis>=4.0.0, which installs redis 8.2.0. Its connection.py
+          # has `frozenset(("c", "C", b"c", b"C"))` (bytes and str mixed), which raises BytesWarning
+          # when the module is imported by python -bb, the way run_test.py starts the tests. That
+          # failed every test that imports torch._inductor in its setup (first run of this
+          # experiment). redis 7.1.0 does not have the line.
+          python -m pip install "redis==7.1.0"
+
+      - name: GPU smoke check
+        timeout-minutes: 10
+        run: |
+          python - <<'PY'
+          import torch
+          print("torch", torch.__version__, "| hip", torch.version.hip, "| git", torch.version.git_version)
+          assert torch.cuda.is_available(), "torch.cuda.is_available() is False: no usable GPU or driver"
+          print("device:", torch.cuda.get_device_name(0))
+          a = torch.randn(512, 512, device="cuda")
+          print("matmul on the GPU ok:", float((a @ a).sum()))
+          PY
+
+      # The MSVC environment and the compiler settings below are what the build job uses. The JIT
+      # experiment (run 45247530615) showed they are what the 8 JIT-extension tests need.
+      - name: Configure MSVC
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Compiler settings from the ROCm SDK
+        run: |
+          set -euo pipefail
+          ROOT_W="$(python -m rocm_sdk path --root)"
+          ROOT="$(cygpath -u "${ROOT_W}")"
+          LLVM_BIN="${ROOT}/lib/llvm/bin"
+          test -f "${LLVM_BIN}/clang-cl.exe"
+          {
+            echo "CC=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
+            echo "CXX=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
+            echo "HIP_CLANG_PATH=$(cygpath -m "${LLVM_BIN}")"
+          } >> "$GITHUB_ENV"
+          if [ -d "${ROOT}/lib/llvm/amdgcn/bitcode" ]; then
+            echo "HIP_DEVICE_LIB_PATH=$(cygpath -w "${ROOT}/lib/llvm/amdgcn/bitcode")" >> "$GITHUB_ENV"
+          fi
+          "${LLVM_BIN}/clang-cl.exe" --version
+
+      - name: GPU check in the test environment
+        timeout-minutes: 5
+        run: |
+          python - <<'PY'
+          import os, torch
+          for name in ("CC", "CXX", "HIP_CLANG_PATH", "HIP_DEVICE_LIB_PATH"):
+              print(f"  {name}={os.environ.get(name, '<unset>')}")
+          print("torch.cuda.is_available():", torch.cuda.is_available())
+          assert torch.cuda.is_available(), "the GPU is not visible to torch in this environment"
+          print("device:", torch.cuda.get_device_name(0))
+          PY
+
+      - name: Run the five suites
+        timeout-minutes: 120
+        run: |
+          export CI=1
+          export BUILD_ENVIRONMENT="linux-noble-rocm-py3.12-mi300"
+          export PYTORCH_TEST_WITH_ROCM=1
+          export PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+          export PYTORCH_PRINT_REPRO_ON_FAILURE=0
+          export TORCH_SERIALIZATION_DEBUG=1
+          export TEST_CONFIG=default
+          export PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL=1
+          export MIOPEN_CUSTOM_CACHE_DIR="$(cygpath -w "$(mktemp -d)")"
+          export PYTHONPATH="$(cygpath -w "${TEST_SOURCE_DIR}/test")"
+          cd "${TEST_SOURCE_DIR}"
+          python test/run_test.py --keep-going --verbose \
+            --include test_torch test_cuda test_unary_ufuncs test_binary_ufuncs test_autograd \
+            --timeout 900 --continue-on-collection-errors
+
+      - name: Summary of the five suites
+        if: always()
+        run: |
+          python - <<'PY'
+          import collections, glob, os
+          import xml.etree.ElementTree as ET
+          rank = {"passed": 3, "failed": 2, "skipped": 1}
+          suites = collections.defaultdict(dict)
+          failures = {}
+          pattern = os.path.join(os.environ["TEST_SOURCE_DIR"], "test", "test-reports", "**", "*.xml")
+          for path in glob.glob(pattern, recursive=True):
+              suite = os.path.basename(os.path.dirname(path))
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  key = (case.get("classname", ""), case.get("name", ""))
+                  state, message = "passed", ""
+                  for child in case:
+                      if child.tag in ("failure", "error"):
+                          state, message = "failed", (child.get("message") or child.text or "")[:150].replace("\n", " ")
+                      elif child.tag == "skipped" and state == "passed":
+                          state = "skipped"
+                  if key not in suites[suite] or rank[state] > rank[suites[suite][key]]:
+                      suites[suite][key] = state
+                      if state == "failed":
+                          failures[(suite,) + key] = message
+          lines = ["| suite | passed | failed | skipped |", "| --- | ---: | ---: | ---: |"]
+          for suite in sorted(suites):
+              c = collections.Counter(suites[suite].values())
+              lines.append(f"| {suite} | {c['passed']} | {c['failed']} | {c['skipped']} |")
+          lines += ["", "Failed tests:"]
+          lines += [f"- {s}: {k[0].split('.')[-1]}.{k[1]}: {m}" for (s, *k), m in sorted(failures.items())] or ["- none"]
+          text = "\n".join(lines)
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(text + "\n")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-test-reports
+          path: ${{ env.TEST_SOURCE_DIR }}/test/test-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove the venv
+        if: always()
+        run: |
+          rm -rf "${VENV_DIR}" || true
