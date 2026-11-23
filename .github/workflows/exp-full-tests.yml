@@ -6,7 +6,7 @@
 # The JIT experiment (run 45247530615) showed that the 8 tests that JIT-compile a C++ extension pass
 # with rocm[devel] expanded plus the MSVC environment and the ROCm SDK's clang-cl as CC/CXX, and fail
 # without the compiler settings. This runs the five suites in that environment, on the wheel of the
-# earlier build (run 44648771899, PyTorch commit 7f24a19c), to get the new baseline: which tests
+# earlier build (run 44648771899, # PyTorch commit: 69197b1962aaa286767d9ab30cafedd4ff810d82), to get the new baseline: which tests
 # still fail once those 8 are fixed. Expected: the 3 TestAmdSmiImport tests (Linux-only).
 
 name: EXPERIMENT full tests
@@ -30,7 +30,7 @@ jobs:
     timeout-minutes: 150
     env:
       PYTHON_VERSION: "3.12"
-      WHEEL_RUN_ID: "44648771899"
+      WHEEL_RUN_ID: "45276257644"
       ROCM_VERSION: "10.1.0"
       ROCM_INDEX_URL: "https://stable.repo.amd.com/rocm/whl-next/"
       TEST_DEVICE_EXTRAS: "device-gfx1200,device-gfx1201"
