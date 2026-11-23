@@ -1,0 +1,251 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# TEMPORARY EXPERIMENT. Lives only on the branch exp-jit-tests; do not merge, delete the branch when done.
+#
+# Question: do the 8 tests that JIT-compile a C++ extension pass on Windows ROCm once the test
+# environment has the ROCm development files (rocm[devel]) and a compiler? In the first baseline
+# run (no devel, no compiler setup) they failed with "Could not load this library ...pyd" and
+# "DLL load failed". They are the 7 TestMemPool tests of test_cuda.py plus test_multi_grad_all_hooks
+# of test_autograd.py.
+#
+# It takes the wheel of an earlier successful build (no rebuild), installs it into a fresh virtual
+# environment together with rocm[libraries,devel,<device extras>], expands the devel package
+# (`rocm_sdk init`), and runs only those tests, in three variants on three machines:
+#   devel-only    : rocm[devel] installed and expanded, nothing else
+#   clang-cl      : + the MSVC environment and CC/CXX/HIP_CLANG_PATH/HIP_DEVICE_LIB_PATH pointing at
+#                   the ROCm SDK's clang-cl (what the build job sets)
+#   clang-cl-path : + ROCM_PATH/ROCM_HOME and the SDK's bin folder first on PATH (as the build job)
+# Compare the three results to see which setting, if any, makes the tests pass.
+
+name: EXPERIMENT JIT extension tests
+
+on:
+  push:
+    branches:
+      - exp-jit-tests
+    paths:
+      - .github/workflows/exp-jit-tests.yml
+
+permissions:
+  contents: read
+
+jobs:
+  jit-tests:
+    name: JIT tests (${{ matrix.variant }})
+    runs-on: ["self-hosted", "Windows", "xsj-dispatch", "radeon-r9700"]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [devel-only, clang-cl, clang-cl-path]
+    env:
+      PYTHON_VERSION: "3.12"
+      # Wheel of an earlier successful build in this repository: run 44648771899, PyTorch commit
+      # 7f24a19c (manual build on 2026-11-20). Its artifacts are kept until 2026-12-04.
+      WHEEL_RUN_ID: "44648771899"
+      ROCM_VERSION: "10.1.0"
+      ROCM_INDEX_URL: "https://stable.repo.amd.com/rocm/whl-next/"
+      TEST_DEVICE_EXTRAS: "device-gfx1200,device-gfx1201"
+      TEST_SOURCE_DIR: C:/pytorch
+      VARIANT: ${{ matrix.variant }}
+      OPENBLAS_NUM_THREADS: "1"
+      PYTORCH_NUM_PYTEST_RERUNS: "2"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Enable git long paths (if git is installed)
+        shell: powershell
+        run: |
+          if (Get-Command git -ErrorAction SilentlyContinue) {
+            git config --global core.longpaths true
+            'core.longpaths set'
+          } else {
+            'git is not installed yet: the checkout will use the REST API'
+          }
+
+      - name: Checkout the setup script (this repository, sparse)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/windows-build-env
+          sparse-checkout-cone-mode: true
+
+      - name: Install missing tools
+        shell: powershell
+        run: |
+          & ./.github/scripts/windows-build-env/setup-build-env.ps1 -SkipPython
+          if ($LASTEXITCODE -ne 0) { throw "setup-build-env.ps1 exited with $LASTEXITCODE" }
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Download the wheel of the earlier build
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pytorch-rocm-windows-wheels-py${{ env.PYTHON_VERSION }}
+          path: wheels
+          run-id: ${{ env.WHEEL_RUN_ID }}
+          github-token: ${{ github.token }}
+
+      - name: Set up virtual environment, install the wheel and the ROCm packages, expand devel
+        timeout-minutes: 25
+        run: |
+          ls -l wheels
+          TORCH_WHEEL="$(ls wheels/torch-*.whl | head -n 1)"
+          VENV_DIR="${RUNNER_TEMP}/venv-${GITHUB_RUN_ID}-${VARIANT}"
+          python -m venv "${VENV_DIR}"
+          echo "VENV_DIR=${VENV_DIR}" >> "$GITHUB_ENV"
+          echo "VIRTUAL_ENV=$(cygpath -w "${VENV_DIR}")" >> "$GITHUB_ENV"
+          echo "$(cygpath -w "${VENV_DIR}/Scripts")" >> "$GITHUB_PATH"
+          VENV_PYTHON="${VENV_DIR}/Scripts/python.exe"
+          "${VENV_PYTHON}" -m pip install --upgrade pip
+          echo "Installing ${TORCH_WHEEL} and rocm[libraries,devel,${TEST_DEVICE_EXTRAS}]==${ROCM_VERSION}"
+          "${VENV_PYTHON}" -m pip install --no-cache-dir \
+            "${TORCH_WHEEL}" "rocm[libraries,devel,${TEST_DEVICE_EXTRAS}]==${ROCM_VERSION}" \
+            --extra-index-url "${ROCM_INDEX_URL}"
+          "${VENV_PYTHON}" -m rocm_sdk --help
+          "${VENV_PYTHON}" -m rocm_sdk init
+          "${VENV_PYTHON}" -m pip list
+
+      # The test files must match the wheel: the commit the wheel reports.
+      - name: Checkout PyTorch test sources
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          WHEEL_SHA="$(cd "${RUNNER_TEMP}" && python -c 'import torch; print(torch.version.git_version)')"
+          echo "Installed wheel reports git version: ${WHEEL_SHA}"
+          rm -rf "${TEST_SOURCE_DIR}"
+          mkdir -p "${TEST_SOURCE_DIR}"
+          cd "${TEST_SOURCE_DIR}"
+          git init --initial-branch=main
+          git config advice.detachedHead false
+          git remote add origin "https://github.com/pytorch/pytorch.git"
+          git fetch --depth 1 origin "${WHEEL_SHA}"
+          git checkout FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Install test requirements
+        run: |
+          python -m pip install pytest pytest-timeout pytest-xdist expecttest hypothesis ninja numpy psutil
+          python -m pip install -r "${TEST_SOURCE_DIR}/.ci/docker/requirements-ci.txt"
+
+      - name: GPU smoke check
+        timeout-minutes: 10
+        run: |
+          python - <<'PY'
+          import torch
+          print("torch", torch.__version__, "| hip", torch.version.hip, "| git", torch.version.git_version)
+          assert torch.cuda.is_available(), "torch.cuda.is_available() is False: no usable GPU or driver"
+          print("device:", torch.cuda.get_device_name(0))
+          a = torch.randn(512, 512, device="cuda")
+          print("matmul on the GPU ok:", float((a @ a).sum()))
+          PY
+
+      # The MSVC environment and the compiler settings below are what the build job uses.
+      - name: Configure MSVC
+        if: matrix.variant != 'devel-only'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+
+      - name: Compiler settings from the ROCm SDK
+        if: matrix.variant != 'devel-only'
+        run: |
+          set -euo pipefail
+          ROOT_W="$(python -m rocm_sdk path --root)"
+          ROOT="$(cygpath -u "${ROOT_W}")"
+          LLVM_BIN="${ROOT}/lib/llvm/bin"
+          test -f "${LLVM_BIN}/clang-cl.exe"
+          {
+            echo "CC=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
+            echo "CXX=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
+            echo "HIP_CLANG_PATH=$(cygpath -m "${LLVM_BIN}")"
+          } >> "$GITHUB_ENV"
+          if [ -d "${ROOT}/lib/llvm/amdgcn/bitcode" ]; then
+            echo "HIP_DEVICE_LIB_PATH=$(cygpath -w "${ROOT}/lib/llvm/amdgcn/bitcode")" >> "$GITHUB_ENV"
+          fi
+          if [ "${VARIANT}" = "clang-cl-path" ]; then
+            {
+              echo "ROCM_HOME=${ROOT_W}"
+              echo "ROCM_PATH=${ROOT_W}"
+            } >> "$GITHUB_ENV"
+            cygpath -w "${ROOT}/bin" >> "$GITHUB_PATH"
+          fi
+          "${LLVM_BIN}/clang-cl.exe" --version
+
+      - name: Run the JIT extension tests
+        timeout-minutes: 30
+        run: |
+          export CI=1
+          export BUILD_ENVIRONMENT="linux-noble-rocm-py3.12-mi300"
+          export PYTORCH_TEST_WITH_ROCM=1
+          export PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
+          export PYTORCH_PRINT_REPRO_ON_FAILURE=0
+          export TORCH_SERIALIZATION_DEBUG=1
+          export TEST_CONFIG=default
+          export PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL=1
+          export MIOPEN_CUSTOM_CACHE_DIR="$(cygpath -w "$(mktemp -d)")"
+          export PYTHONPATH="$(cygpath -w "${TEST_SOURCE_DIR}/test")"
+          echo "variant=${VARIANT} CC=${CC:-unset} CXX=${CXX:-unset} ROCM_PATH=${ROCM_PATH:-unset}"
+          cd "${TEST_SOURCE_DIR}"
+          rc_cuda=0
+          rc_autograd=0
+          python test/run_test.py --keep-going --verbose --include test_cuda \
+            -k "test_mempool_with_allocator or test_mempool_empty_cache_inactive or test_mempool_limited_memory_with_allocator or test_custom_mempool_free_exception_does_not_fail_malloc or test_custom_mempool_free_exception_propagates_from_empty_cache or test_deleted_mempool_not_used_on_oom or test_tensor_delete_after_allocator_delete" \
+            --timeout 900 --continue-on-collection-errors || rc_cuda=$?
+          python test/run_test.py --keep-going --verbose --include test_autograd \
+            -k "test_multi_grad_all_hooks" \
+            --timeout 900 --continue-on-collection-errors || rc_autograd=$?
+          echo "exit codes: test_cuda=${rc_cuda} test_autograd=${rc_autograd}"
+
+      - name: Result of each of the 8 tests
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob, os
+          import xml.etree.ElementTree as ET
+          wanted = ["test_mempool_with_allocator", "test_mempool_empty_cache_inactive",
+                    "test_mempool_limited_memory_with_allocator",
+                    "test_custom_mempool_free_exception_does_not_fail_malloc",
+                    "test_custom_mempool_free_exception_propagates_from_empty_cache",
+                    "test_deleted_mempool_not_used_on_oom", "test_tensor_delete_after_allocator_delete",
+                    "test_multi_grad_all_hooks"]
+          status = {}
+          pattern = os.path.join(os.environ["TEST_SOURCE_DIR"], "test", "test-reports", "**", "*.xml")
+          for path in glob.glob(pattern, recursive=True):
+              for case in ET.parse(path).getroot().iter("testcase"):
+                  name = case.get("name", "")
+                  if name not in wanted:
+                      continue
+                  state = "passed"
+                  for child in case:
+                      if child.tag in ("failure", "error"):
+                          state = "FAILED: " + (child.get("message") or "")[:110].replace("\n", " ")
+                      elif child.tag == "skipped" and state == "passed":
+                          state = "skipped"
+                  key = (case.get("classname", "").split(".")[-1], name)
+                  if key not in status or state == "passed":
+                      status[key] = state
+          print("variant:", os.environ["VARIANT"])
+          for (cls, name), state in sorted(status.items()):
+              print(f"  {cls}.{name}: {state}")
+          missing = [n for n in wanted if not any(n == k[1] for k in status)]
+          print("not found in the reports:", missing or "none")
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: jit-test-reports-${{ matrix.variant }}
+          path: ${{ env.TEST_SOURCE_DIR }}/test/test-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove the venv
+        if: always()
+        run: |
+          rm -rf "${VENV_DIR}" || true
