@@ -29,6 +29,9 @@ on:
 
 permissions:
   contents: read
+  # Downloading the wheel of an earlier run lists that run's artifacts, which needs actions: read
+  # (without it the download fails with 403 "Resource not accessible by integration").
+  actions: read
 
 jobs:
   jit-tests:
