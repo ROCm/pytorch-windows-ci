@@ -1,0 +1,167 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# Windows PyTorch (ROCm) CI.
+#
+# Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
+# with it. It builds only; the tests will be added as a second reusable workflow.
+#   - cron: builds the tip of main of pytorch/pytorch when the run starts. The time is the one
+#     pytorch/crcr-test uses for its nightly job: about 30 minutes after PyTorch updates its
+#     own nightly branch (08:00 UTC).
+#   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
+#     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
+#     it is empty.
+#   - CRCR (repository_dispatch): builds the head commit of a pytorch/pytorch pull request. The
+#     relay sends an event for every pull request event in pytorch/pytorch, so every event starts
+#     a run, but the jobs only run when the pull request is not closed and carries the label
+#     ciflow/crcr/rocm-windows-ci. The label is what allows a pull request's code (which may come
+#     from a fork) to be built on the runners. A newer event for the same pull request cancels
+#     the build in progress.
+# The defaults of the settings are given once, in the `with:` of the build job below (cron and
+# CRCR events have no inputs). The wheel is uploaded by the reusable workflow.
+# A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
+# only (workflow_dispatch can be pointed at another branch once the workflow is on main).
+# Nothing is reported to CRCR.
+
+name: Windows PyTorch ROCm
+
+on:
+  schedule:
+    - cron: "30 8 * * *"  # daily at 08:30 UTC
+  repository_dispatch:
+    types:
+      - pull_request
+  workflow_dispatch:
+    inputs:
+      pytorch_repository:
+        description: GitHub repository to build.
+        type: choice
+        options:
+          - "pytorch/pytorch"
+          - "ROCm/pytorch"
+        default: "pytorch/pytorch"
+      sha:
+        description: "Commit SHA (40 characters) of pytorch_repository to build. Leave empty for the tip of its default branch."
+        type: string
+        required: false
+        default: ""
+      rocm_arch:
+        description: GPU targets to build for, separated by semicolons.
+        type: string
+        default: "gfx1200;gfx1201"
+      python_version:
+        description: Python version.
+        type: string
+        default: "3.12"
+      rocm_version:
+        description: ROCm SDK package version to install and build against (must exist on the index chosen below).
+        type: string
+        default: "10.1.0"
+      rocm_index_url:
+        description: pip index that serves the rocm packages (stable or nightly).
+        type: choice
+        options:
+          - "https://stable.repo.amd.com/rocm/whl-next/"
+          - "https://nightly.repo.amd.com/rocm/whl-next/"
+        default: "https://stable.repo.amd.com/rocm/whl-next/"
+      max_jobs:
+        description: Maximum parallel compile jobs (the R9700 VM has about 32 GB RAM).
+        type: string
+        default: "8"
+      runner_labels:
+        description: Runner labels as a JSON array.
+        type: string
+        default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
+
+run-name: >-
+  Windows PyTorch ROCm build -
+  ${{ github.event_name == 'schedule' && 'cron' || (github.event_name == 'repository_dispatch' && format('CRCR PR #{0} {1}', github.event.client_payload.payload.pull_request.number, github.event.client_payload.payload.action) || 'manual') }}
+  (${{ inputs.pytorch_repository || 'pytorch/pytorch' }} ${{ inputs.sha || github.event.client_payload.payload.pull_request.head.sha || 'default branch tip' }}, ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }})
+
+# Same pattern as upstream PyTorch's workflows (for example periodic-rocm-mi200.yml): the group is
+# built from the workflow name, the pull request number (or the branch for other events), a unique
+# run id for manual runs (they never cancel or get cancelled), and a flag for scheduled runs. A
+# newer event for the same pull request (a new commit, or the pull request being closed) cancels
+# the run in progress.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.client_payload.payload.pull_request.number || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}-${{ github.event_name == 'schedule' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve-sha:
+    name: resolve-sha
+    # Cron and manual runs always go on. For a CRCR event, only a pull request that is not closed
+    # and carries the label (the same condition as crcr-hello-world.yml). The build job needs
+    # this job, so it is skipped too when this one is.
+    if: >-
+      github.event_name != 'repository_dispatch' ||
+      (github.event.client_payload.event_type == 'pull_request' &&
+      github.event.client_payload.payload.action != 'closed' &&
+      contains(github.event.client_payload.payload.pull_request.labels.*.name,
+      'ciflow/crcr/rocm-windows-ci'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      repository: ${{ steps.sha.outputs.repository }}
+    steps:
+      - name: Resolve the PyTorch SHA
+        id: sha
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          # Only set for a CRCR event: the head commit of the pull request. It comes from another
+          # repository, so it goes through an environment variable and is checked below.
+          PAYLOAD_SHA: ${{ github.event.client_payload.payload.pull_request.head.sha }}
+          PYTORCH_REPOSITORY: ${{ inputs.pytorch_repository || 'pytorch/pytorch' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ -n "${INPUT_SHA}" ]; then
+            SHA="${INPUT_SHA}"
+            echo "Using the SHA given as input: ${SHA}"
+          elif [ -n "${PAYLOAD_SHA}" ]; then
+            SHA="${PAYLOAD_SHA}"
+            echo "Using the head commit of the CRCR pull request: ${SHA}"
+          else
+            # The default branch differs per repository: main for pytorch/pytorch, develop for
+            # ROCm/pytorch (whose main branch is old).
+            API="https://api.github.com/repos/${PYTORCH_REPOSITORY}"
+            BRANCH=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API}" | jq -r '.default_branch')
+            if [ -z "${BRANCH}" ] || [ "${BRANCH}" = "null" ]; then
+              echo "::error::Could not read the default branch of ${PYTORCH_REPOSITORY}"
+              exit 1
+            fi
+            SHA=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API}/commits/${BRANCH}" | jq -r '.sha')
+            echo "Tip of ${BRANCH} of ${PYTORCH_REPOSITORY}: ${SHA}"
+          fi
+          if ! [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Not a 40-character commit SHA: '${SHA}'"
+            exit 1
+          fi
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "repository=${PYTORCH_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "### PyTorch commit to build" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${PYTORCH_REPOSITORY}@${SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: resolve-sha
+    uses: ./.github/workflows/_windows-pytorch-rocm-build.yml
+    with:
+      pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
+      pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
+      rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
+      python_version: ${{ inputs.python_version || '3.12' }}
+      rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
+      rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
+      max_jobs: ${{ inputs.max_jobs || '8' }}
+      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
