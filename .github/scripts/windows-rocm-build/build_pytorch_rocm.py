@@ -35,6 +35,7 @@ import os
 import platform
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -341,38 +342,177 @@ def memory_status_gb():
     )
 
 
-def heartbeat_line(started, disk_path, peak):
+class _FileTime(ctypes.Structure):
+    """Windows FILETIME: a 64-bit count of 100 ns units in two halves."""
+
+    _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+    def value(self):
+        return (self.dwHighDateTime << 32) | self.dwLowDateTime
+
+
+def cpu_times():
+    """Returns (idle, busy) CPU time of the whole machine since boot, in 100 ns units."""
+    idle, kernel, user = _FileTime(), _FileTime(), _FileTime()
+    if not ctypes.windll.kernel32.GetSystemTimes(
+        ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)
+    ):
+        raise OSError("GetSystemTimes failed")
+    # the kernel time includes the idle time
+    return idle.value(), kernel.value() + user.value() - idle.value()
+
+
+def uptime_minutes():
+    """Minutes since the machine was booted."""
+    get_tick_count = ctypes.windll.kernel32.GetTickCount64
+    get_tick_count.restype = ctypes.c_ulonglong
+    return get_tick_count() / 60000
+
+
+def github_reachable(timeout=3):
+    """Whether a TCP connection to api.github.com:443 works (the runner needs it to report)."""
+    try:
+        with socket.create_connection(("api.github.com", 443), timeout=timeout):
+            return "ok"
+    except OSError as exc:
+        return f"FAILED ({type(exc).__name__}: {exc})"
+
+
+# Warnings, errors, Windows Update events and shutdown/restart reasons (event 1074) of the System log.
+SYSTEM_EVENTS_QUERY = (
+    "*[System[(Level=1 or Level=2 or Level=3 or EventID=1074 or "
+    "Provider[@Name='Microsoft-Windows-WindowsUpdateClient']) and "
+    "TimeCreated[timediff(@SystemTime) <= {milliseconds}]]]"
+)
+
+
+def recent_system_events(seconds, limit=8):
+    """Returns one line per recent System log event of interest, newest first."""
+    result = subprocess.run(
+        [
+            "wevtutil",
+            "qe",
+            "System",
+            "/q:" + SYSTEM_EVENTS_QUERY.format(milliseconds=int(seconds * 1000)),
+            f"/c:{limit}",
+            "/rd:true",
+            "/f:text",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise OSError(
+            f"wevtutil failed: {result.stdout.strip()} {result.stderr.strip()}"
+        )
+    lines = []
+    for block in result.stdout.split("Event[")[1:]:
+        fields = {}
+        description = ""
+        text = block.splitlines()
+        for i, line in enumerate(text):
+            key, _, value = line.strip().partition(":")
+            if key in ("Source", "Event ID", "Date", "Level"):
+                fields[key] = value.strip()
+            elif key == "Description":
+                description = next((t.strip() for t in text[i + 1 :] if t.strip()), "")
+                break
+        lines.append(
+            f"{fields.get('Date', '?')[11:19]}Z {fields.get('Level', '?')} "
+            f"{fields.get('Source', '?')} id={fields.get('Event ID', '?')}: {description[:200]}"
+        )
+    return lines
+
+
+def machine_details_lines():
+    """What identifies the machine and its state, printed once when the heartbeat starts."""
+    uptime = uptime_minutes()
+    booted = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(time.time() - uptime * 60))
+    lines = [
+        f"machine {platform.node()} | {platform.platform()} | {os.cpu_count()} logical CPUs | "
+        f"booted {booted} ({uptime:.1f} min ago)"
+    ]
+    # the license state, because an expired license has shut runner VMs down before
+    try:
+        slmgr = Path(os.environ.get("windir", r"C:\Windows")) / "System32" / "slmgr.vbs"
+        result = subprocess.run(
+            ["cscript", "//nologo", str(slmgr), "/xpr"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        text = [t.strip() for t in result.stdout.splitlines() if t.strip()]
+        lines.append(f"license: {text[-1] if text else 'no output'}")
+    except Exception as exc:  # never let monitoring break the build
+        lines.append(f"license: could not be read ({exc})")
+    return lines
+
+
+def heartbeat_line(started, disk_path, peak, state=None):
+    state = {} if state is None else state
     ram_used, ram_total, commit_used, commit_limit = memory_status_gb()
     free_disk = shutil.disk_usage(disk_path).free / 1024**3
     peak["ram_used"] = max(peak.get("ram_used", 0.0), ram_used)
     peak["commit_used"] = max(peak.get("commit_used", 0.0), commit_used)
     peak["min_free_disk"] = min(peak.get("min_free_disk", free_disk), free_disk)
+    # CPU use since the previous heartbeat (the first heartbeat has nothing to compare with)
+    idle, busy = cpu_times()
+    previous = state.get("cpu")
+    state["cpu"] = (idle, busy)
+    cpu = "n/a"
+    if previous and (idle - previous[0]) + (busy - previous[1]) > 0:
+        cpu = f"{100 * (busy - previous[1]) / ((idle - previous[0]) + (busy - previous[1])):.0f}%"
     minutes = (time.time() - started) / 60
     return (
-        f"[heartbeat {time.strftime('%H:%M:%S')}] build {minutes:.1f} min | "
+        f"[heartbeat {time.strftime('%H:%M:%SZ', time.gmtime())}] build {minutes:.1f} min | "
         f"RAM used {ram_used:.1f}/{ram_total:.1f} GB | "
         f"commit {commit_used:.1f}/{commit_limit:.1f} GB | "
-        f"{os.path.splitdrive(str(disk_path))[0] or 'disk'} free {free_disk:.1f} GB"
+        f"{os.path.splitdrive(str(disk_path))[0] or 'disk'} free {free_disk:.1f} GB | "
+        f"CPU {cpu} | uptime {uptime_minutes():.1f} min | github.com:443 {github_reachable()}"
     )
 
 
 def start_heartbeat(interval, disk_path):
-    """Prints memory and disk use into the build output every `interval` seconds.
+    """Prints the state of the machine into the build output every `interval` seconds.
 
-    Because the lines are part of the build's own log, they reach the CI log live, so the
-    last numbers are available even if the machine dies during the build.
+    A line has the memory, commit charge, free disk, CPU use, uptime and whether github.com
+    can be reached. At the start it also prints the machine and license details, and every
+    EVENTS_INTERVAL seconds the new warnings, errors, Windows Update and restart events of the
+    System log. Because the lines are part of the build's own log, they reach the CI log live, so
+    the last numbers are available even if the machine dies during the build (for example when
+    Windows Update restarts it).
     Returns (stop_event, thread, peak) where peak collects the maximum values seen."""
     stop = threading.Event()
     peak = {}
+    state = {}
     started = time.time()
+    events_interval = 300
+
+    def guarded(what, function):
+        try:
+            return function()
+        except Exception as exc:  # never let monitoring break the build
+            print(f"[heartbeat] could not read {what}: {exc}", flush=True)
+            return []
 
     def emit():
-        try:
-            print(heartbeat_line(started, disk_path, peak), flush=True)
-        except Exception as exc:  # never let monitoring break the build
-            print(f"[heartbeat] could not read memory/disk: {exc}", flush=True)
+        lines = guarded(
+            "memory/disk/cpu", lambda: [heartbeat_line(started, disk_path, peak, state)]
+        )
+        for line in lines:
+            print(line, flush=True)
+        if time.time() - state.get("events_at", 0) >= events_interval:
+            since = events_interval if "events_at" in state else 3600
+            state["events_at"] = time.time()
+            for line in guarded(
+                "the System event log", lambda: recent_system_events(since)
+            ):
+                print(f"[heartbeat]   event {line}", flush=True)
 
     def loop():
+        for line in guarded("the machine details", machine_details_lines):
+            print(f"[heartbeat] {line}", flush=True)
         emit()
         while not stop.wait(interval):
             emit()
