@@ -4,12 +4,13 @@
 # Runner hello (diagnostic).
 #
 # A short job on the Windows Radeon runners that prints what machine it got and then holds it for
-# a minute or two (longer for the 09:12 UTC slot). It is the first step in finding out why the
-# nightly build loses its runner (the cron builds of 2026-11-20 to 2026-11-23 all lost it at about
-# 09:15 UTC): run the same job from a schedule at several times of day and by hand, then compare
-# the results and the runner details.
-#   - schedule: 02:15, 08:35 (the time of the nightly build), 09:12 (holds the machine for 10
-#     minutes, so it is running at 09:14 to 09:16 UTC, when the builds were lost), 14:15, 20:15
+# a minute or two. It is the first step in finding out why the nightly build loses its runner (the
+# cron builds of 2026-11-20 to 2026-11-24 all lost it, the first four at about 09:15 UTC and the
+# last at 09:29 UTC): run the same job from a schedule around the clock and by hand, then compare
+# the results and the runner details. The companion runner-soak-test.yml holds a runner for much
+# longer.
+#   - schedule: every 2 hours at 12 minutes past an odd hour (01:12, 03:12, ... 23:12 UTC), which
+#     is in between the cron builds (at :30 of the even hours)
 #   - workflow_dispatch: any time, with the number of minutes to hold the machine
 # No PyTorch, no build, no checkout.
 
@@ -17,11 +18,7 @@ name: Runner hello
 
 on:
   schedule:
-    - cron: "15 2 * * *"
-    - cron: "35 8 * * *"
-    - cron: "12 9 * * *"
-    - cron: "15 14 * * *"
-    - cron: "15 20 * * *"
+    - cron: "12 1-23/2 * * *"
   workflow_dispatch:
     inputs:
       minutes:
@@ -52,7 +49,7 @@ jobs:
     env:
       EVENT_NAME: ${{ github.event_name }}
       EVENT_SCHEDULE: ${{ github.event.schedule }}
-      HELLO_MINUTES: ${{ inputs.minutes || (github.event.schedule == '12 9 * * *' && '10' || '2') }}
+      HELLO_MINUTES: ${{ inputs.minutes || '2' }}
     steps:
       - name: Details
         shell: powershell
