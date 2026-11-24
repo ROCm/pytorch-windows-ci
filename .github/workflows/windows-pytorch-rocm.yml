@@ -4,7 +4,8 @@
 # Windows PyTorch (ROCm) CI.
 #
 # Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
-# with it. It builds only; the tests will be added as a second reusable workflow.
+# with it, then calls the reusable test workflow (_windows-pytorch-rocm-test.yml) with the wheel
+# that the build uploaded.
 #   - cron: builds the tip of main of pytorch/pytorch when the run starts. The time is the one
 #     pytorch/crcr-test uses for its nightly job: about 30 minutes after PyTorch updates its
 #     own nightly branch (08:00 UTC).
@@ -18,7 +19,8 @@
 #     from a fork) to be built on the runners. A newer event for the same pull request cancels
 #     the build in progress.
 # The defaults of the settings are given once, in the `with:` of the build job below (cron and
-# CRCR events have no inputs). The wheel is uploaded by the reusable workflow.
+# CRCR events have no inputs). The wheel is uploaded by the build workflow and installed by the
+# test workflow.
 # A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
 # only (workflow_dispatch can be pointed at another branch once the workflow is on main).
 # Nothing is reported to CRCR.
@@ -164,4 +166,18 @@ jobs:
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       max_jobs: ${{ inputs.max_jobs || '8' }}
+      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
+
+  test:
+    name: Test
+    needs: [resolve-sha, build]
+    uses: ./.github/workflows/_windows-pytorch-rocm-test.yml
+    with:
+      pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
+      pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
+      artifact_name: ${{ needs.build.outputs.artifact-name }}
+      rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
+      python_version: ${{ inputs.python_version || '3.12' }}
+      rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
+      rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
