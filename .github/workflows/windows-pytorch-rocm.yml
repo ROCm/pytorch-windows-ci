@@ -5,11 +5,12 @@
 #
 # Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
 # with it. It builds only; the tests will be added as a second reusable workflow.
-#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 2 hours (at
-#     :30, which includes 08:30, the time pytorch/crcr-test uses for its nightly job: about 30
-#     minutes after PyTorch updates its own nightly branch at 08:00 UTC). The runs are frequent
-#     on purpose, to find out when and why the Windows runners are lost during a build. A build
-#     takes about 75 minutes, so a run normally ends before the next one starts; if one is still
+#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 3 hours (at
+#     02:30, 05:30, 08:30, ... 23:30 UTC; 08:30 is the time pytorch/crcr-test uses for its
+#     nightly job: about 30 minutes after PyTorch updates its own nightly branch at 08:00 UTC).
+#     The runs are frequent on purpose, to find out when and why the Windows runners are lost
+#     during a build. A build takes about 75 minutes and the tests about another hour (once the
+#     test workflow is added), so a run normally ends before the next one starts; if one is still
 #     going (or still waiting for a runner) when the next one starts, the newer run cancels it
 #     (see `concurrency` below).
 #   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
@@ -31,7 +32,7 @@ name: Windows PyTorch ROCm
 
 on:
   schedule:
-    - cron: "30 */2 * * *"  # every 2 hours, at 00:30, 02:30, ... 22:30 UTC
+    - cron: "30 2-23/3 * * *"  # every 3 hours, at 02:30, 05:30, 08:30, ... 23:30 UTC
   repository_dispatch:
     types:
       - pull_request
