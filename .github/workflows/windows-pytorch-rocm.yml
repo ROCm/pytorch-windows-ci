@@ -5,14 +5,20 @@
 #
 # Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
 # with it. It builds only; the tests will be added as a second reusable workflow.
-#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 3 hours (at
-#     02:30, 05:30, 08:30, ... 23:30 UTC; 08:30 is the time pytorch/crcr-test uses for its
-#     nightly job: about 30 minutes after PyTorch updates its own nightly branch at 08:00 UTC).
-#     The runs are frequent on purpose, to find out when and why the Windows runners are lost
-#     during a build. A build takes about 75 minutes and the tests about another hour (once the
-#     test workflow is added), so a run normally ends before the next one starts; if one is still
-#     going (or still waiting for a runner) when the next one starts, the newer run cancels it
-#     (see `concurrency` below).
+#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 3 hours: at
+#     01:30, 04:30, 10:30, 13:30, 16:30, 19:30 and 22:30 UTC. The 10:30 run is the nightly run
+#     (after PyTorch updates its own nightly branch at 08:00 UTC).
+#     Why these times: the infrastructure team traced the lost runners to Windows Update on the
+#     runner VMs, which restarts the machine and kills the job on it ("the runner lost
+#     communication with the server"). Every build that was running at about 09:15 to 09:30 UTC
+#     was lost (2026-11-20 to 2026-11-24, five builds that had run for about 50 minutes), and
+#     builds at other times finished. So no scheduled run is running between about 07:30 and
+#     10:00 UTC: a run takes about 75 minutes to build and about an hour to test, and the last run
+#     before the gap starts at 04:30. Once the infrastructure team has fixed the update window,
+#     the gap can be filled again. Pull request (CRCR) and manual runs cannot be scheduled and
+#     are lost when they run into that window.
+#     A run normally ends before the next one starts; if one is still going (or still waiting for
+#     a runner) when the next one starts, the newer run cancels it (see `concurrency` below).
 #   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
 #     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
 #     it is empty.
@@ -32,7 +38,8 @@ name: Windows PyTorch ROCm
 
 on:
   schedule:
-    - cron: "30 2-23/3 * * *"  # every 3 hours, at 02:30, 05:30, 08:30, ... 23:30 UTC
+    - cron: "30 10 * * *"  # the nightly run, 10:30 UTC (the one that reports to CRCR, once it does)
+    - cron: "30 1,4,13,16,19,22 * * *"  # the other runs, 3 hours apart; none starts at 07:30 or 08:30
   repository_dispatch:
     types:
       - pull_request
