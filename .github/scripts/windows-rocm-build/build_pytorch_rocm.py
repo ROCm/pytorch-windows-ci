@@ -449,6 +449,34 @@ def machine_details_lines():
     return lines
 
 
+def cpu_use(state):
+    """CPU use since the previous heartbeat (the first heartbeat has nothing to compare with)."""
+    idle, busy = cpu_times()
+    previous = state.get("cpu")
+    state["cpu"] = (idle, busy)
+    if previous and (idle - previous[0]) + (busy - previous[1]) > 0:
+        return f"{100 * (busy - previous[1]) / ((idle - previous[0]) + (busy - previous[1])):.0f}%"
+    return "n/a"
+
+
+def diagnostic_fields(state):
+    """The CPU, uptime and network fields of a heartbeat line. Each one falls back to n/a when it
+    cannot be read, so a failing diagnostic never drops the memory and disk numbers of the line.
+    """
+    fields = []
+    for label, read in (
+        ("CPU", lambda: cpu_use(state)),
+        ("uptime", lambda: f"{uptime_minutes():.1f} min"),
+        ("github.com:443", github_reachable),
+    ):
+        try:
+            value = read()
+        except Exception as exc:  # never let monitoring break the build
+            value = f"n/a ({type(exc).__name__})"
+        fields.append(f"{label} {value}")
+    return " | ".join(fields)
+
+
 def heartbeat_line(started, disk_path, peak, state=None):
     state = {} if state is None else state
     ram_used, ram_total, commit_used, commit_limit = memory_status_gb()
@@ -456,20 +484,13 @@ def heartbeat_line(started, disk_path, peak, state=None):
     peak["ram_used"] = max(peak.get("ram_used", 0.0), ram_used)
     peak["commit_used"] = max(peak.get("commit_used", 0.0), commit_used)
     peak["min_free_disk"] = min(peak.get("min_free_disk", free_disk), free_disk)
-    # CPU use since the previous heartbeat (the first heartbeat has nothing to compare with)
-    idle, busy = cpu_times()
-    previous = state.get("cpu")
-    state["cpu"] = (idle, busy)
-    cpu = "n/a"
-    if previous and (idle - previous[0]) + (busy - previous[1]) > 0:
-        cpu = f"{100 * (busy - previous[1]) / ((idle - previous[0]) + (busy - previous[1])):.0f}%"
     minutes = (time.time() - started) / 60
     return (
         f"[heartbeat {time.strftime('%H:%M:%SZ', time.gmtime())}] build {minutes:.1f} min | "
         f"RAM used {ram_used:.1f}/{ram_total:.1f} GB | "
         f"commit {commit_used:.1f}/{commit_limit:.1f} GB | "
         f"{os.path.splitdrive(str(disk_path))[0] or 'disk'} free {free_disk:.1f} GB | "
-        f"CPU {cpu} | uptime {uptime_minutes():.1f} min | github.com:443 {github_reachable()}"
+        f"{diagnostic_fields(state)}"
     )
 
 
@@ -498,7 +519,7 @@ def start_heartbeat(interval, disk_path):
 
     def emit():
         lines = guarded(
-            "memory/disk/cpu", lambda: [heartbeat_line(started, disk_path, peak, state)]
+            "memory and disk", lambda: [heartbeat_line(started, disk_path, peak, state)]
         )
         for line in lines:
             print(line, flush=True)
