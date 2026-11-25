@@ -1,0 +1,61 @@
+# Copyright Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# TEMPORARY EXPERIMENT. Lives only on the branch exp-report; do not merge, delete the branch when done.
+#
+# Checks the reporting path of the CRCR relay without a build: the callback action can be used by
+# this repository's Actions policy, the OIDC token is accepted, and the relay answers HTTP 200. It
+# sends one "nightly" callback with an invented result for a real commit of pytorch/pytorch main,
+# under the job name exp-report-test.
+# RUN IT ONLY WHILE THIS REPOSITORY IS AT L1, where the relay accepts the callback and ignores it.
+# From L2 on, the relay would show the invented result on the HUD page.
+
+name: EXPERIMENT report to CRCR
+
+on:
+  push:
+    branches:
+      - exp-report
+    paths:
+      - .github/workflows/exp-report-test.yml
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Tip of main
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+    steps:
+      - name: Tip of main of pytorch/pytorch
+        id: sha
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          SHA=$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/pytorch/pytorch/commits/main | jq -r '.sha')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "main is at ${SHA}"
+
+  report:
+    name: Report
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - name: Send a synthetic nightly callback
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@e74130a356eb17e3431571bc3af15c20ba88b6e6 # main
+        with:
+          status: completed
+          conclusion: success
+          job-name: exp-report-test
+          event-type: nightly
+          delivery-id: ${{ needs.resolve.outputs.sha }}
+          test-results: '{"passed": 3, "failed": 1, "skipped": 2}'
+          failed-tests-detail: '[{"name": "test_example", "classname": "TestExample", "message": "synthetic failure from exp-report-test.yml"}]'
