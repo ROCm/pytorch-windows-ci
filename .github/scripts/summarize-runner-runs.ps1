@@ -1,20 +1,31 @@
 # Summarizes the runs of a workflow in ROCm/pytorch-windows-ci: trigger, times, result, runner,
-# and (with -WithLog) the machine details the job printed. Read only; nothing is changed.
+# and (with -WithLog) what the build's heartbeat printed: the machine, when it was booted, the
+# license, and the last heartbeat line before the job ended or the runner was lost. Read only;
+# nothing is changed.
+#
+# Run by hand from a clone of the repository (no workflow calls it). Needs the GitHub CLI (gh),
+# logged in. The machine, boot time and license lines exist in the logs of builds that ran with
+# the extended heartbeat of build_pytorch_rocm.py; older logs only have the last heartbeat line.
 #
 # Examples (PowerShell):
-#   .\summarize-runner-runs.ps1 -Workflow runner-hello.yml
-#   .\summarize-runner-runs.ps1 -Workflow runner-hello.yml -Limit 40 -WithLog
+#   .\.github\scripts\summarize-runner-runs.ps1
+#   .\.github\scripts\summarize-runner-runs.ps1 -Event schedule -Limit 40 -WithLog
 param(
-    [string]$Workflow = "runner-hello.yml",
+    [string]$Workflow = "windows-pytorch-rocm.yml",
     [string]$Repo = "ROCm/pytorch-windows-ci",
     [int]$Limit = 20,
+    # Only runs started by this event (schedule, workflow_dispatch, repository_dispatch); all by default.
+    [string]$Event = "",
     [switch]$WithLog
 )
 
-$runs = (gh run list --repo $Repo --workflow $Workflow --limit $Limit --json databaseId,displayTitle,event,status,conclusion,createdAt | ConvertFrom-Json)
+$listArgs = @("run", "list", "--repo", $Repo, "--workflow", $Workflow, "--limit", $Limit, "--json", "databaseId,displayTitle,event,status,conclusion,createdAt")
+if ($Event) { $listArgs += @("--event", $Event) }
+$runs = (gh @listArgs | ConvertFrom-Json)
 $rows = foreach ($run in $runs) {
     $jobs = (gh api "repos/$Repo/actions/runs/$($run.databaseId)/jobs" | ConvertFrom-Json).jobs
-    $job = $jobs | Select-Object -First 1
+    # The build job (its name starts with Build); a run with no such job (skipped) shows empty fields.
+    $job = $jobs | Where-Object { $_.name -like "Build*" } | Select-Object -First 1
     $minutes = $null
     if ($job -and $job.started_at -and $job.completed_at) {
         $minutes = [math]::Round(([DateTime]$job.completed_at - [DateTime]$job.started_at).TotalMinutes, 1)
@@ -28,14 +39,15 @@ $rows = foreach ($run in $runs) {
         Runner     = if ($job) { $job.runner_name } else { "" }
     }
     if ($WithLog) {
-        $log = gh run view $run.databaseId --repo $Repo --log 2>$null | Out-String
+        $log = ""
+        # --allow-escape-sequences: the log has terminal color codes, which gh refuses to print otherwise
+        if ($job -and $job.started_at) { $log = gh api "repos/$Repo/actions/jobs/$($job.id)/logs" --allow-escape-sequences 2>$null | Out-String }
         $get = { param($pattern) $m = [regex]::Match($log, $pattern); if ($m.Success) { $m.Groups[1].Value.Trim() } else { "" } }
-        $row["Boot"]    = & $get "LastBootUpTime\s*:\s*([^\r\n]+)"
-        $row["Version"] = & $get "BuildNumber\s*:\s*([^\r\n]+)"
-        $row["License"] = & $get "License Status:\s*([^\r\n]+)"
-        $row["Expiry"]  = & $get "((?:The machine is permanently activated|will expire|Timebased)[^\r\n]*)"
-        $row["LastBeat"] = & $get "(?s).*\[(?:hello|soak) ([^\]]+)\]"
+        $row["Machine"]  = & $get "\[heartbeat\] machine ([^\r\n|]+)"
+        $row["Booted"]   = & $get "booted ([^\r\n(]+)"
+        $row["License"]  = & $get "\[heartbeat\] license: ([^\r\n]+)"
+        $row["LastBeat"] = & $get "(?s).*\[heartbeat (\d\d:\d\d:\d\dZ?\][^\r\n]*)"
     }
     [pscustomobject]$row
 }
-$rows | Format-Table -AutoSize | Out-String -Width 250
+$rows | Format-Table -AutoSize | Out-String -Width 300
