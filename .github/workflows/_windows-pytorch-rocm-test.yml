@@ -19,7 +19,8 @@
 #     hangs until the 900 s timeout, three times (about 45 minutes), because device-side asserts
 #     do not reach the host on Windows ROCm
 # The reports are uploaded as the artifact test-reports-py<python_version>, and the run summary
-# lists the failed tests, the tests that hung and the tests that needed a rerun.
+# lists the failed tests, the tests that hung and the tests that needed a rerun. The counts and
+# the failed tests are also workflow outputs, for the job that reports to the CRCR relay.
 
 name: Windows PyTorch ROCm test (reusable)
 
@@ -59,6 +60,14 @@ on:
         required: true
         type: string
 
+    outputs:
+      test_results:
+        description: JSON with the counts of passed, failed and skipped tests.
+        value: ${{ jobs.test.outputs.test_results }}
+      failed_tests_detail:
+        description: JSON array with the name, class and message of every failed test, including the tests that hung.
+        value: ${{ jobs.test.outputs.failed_tests_detail }}
+
 permissions:
   contents: read
 
@@ -67,6 +76,9 @@ jobs:
     name: Test | ${{ inputs.rocm_arch }}
     runs-on: ${{ fromJSON(inputs.runner_labels) }}
     timeout-minutes: 150
+    outputs:
+      test_results: ${{ steps.summary.outputs.test_results }}
+      failed_tests_detail: ${{ steps.summary.outputs.failed_tests_detail }}
     env:
       PYTORCH_REPOSITORY: ${{ inputs.pytorch_repository }}
       PYTORCH_REF: ${{ inputs.pytorch_ref }}
@@ -224,7 +236,10 @@ jobs:
         timeout-minutes: 120
         run: |
           export CI=1
-          export BUILD_ENVIRONMENT="linux-noble-rocm-py3.12-mi300"
+          # run_test.py only uses this for the slow flag, target determination (off for xpu and
+          # onnx), the test-times key and the report metadata. It selects no ROCm or Linux path:
+          # the ROCm behavior comes from PYTORCH_TEST_WITH_ROCM below.
+          export BUILD_ENVIRONMENT="win-rocm-py${PYTHON_VERSION}"
           export PYTORCH_TEST_WITH_ROCM=1
           export PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
           export PYTORCH_PRINT_REPRO_ON_FAILURE=0
@@ -239,10 +254,11 @@ jobs:
             --timeout 900 --continue-on-collection-errors
 
       - name: Summary of the five suites
+        id: summary
         if: always()
         run: |
           python - <<'PY'
-          import collections, glob, os, re
+          import collections, glob, json, os, re
           import xml.etree.ElementTree as ET
 
           reports = os.path.join(os.environ["TEST_SOURCE_DIR"], "test", "test-reports")
@@ -304,6 +320,27 @@ jobs:
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
               f.write(text + "\n")
+
+          # What the CRCR relay is sent (the step outputs test_results and failed_tests_detail). A test that
+          # hung or crashed has no result in the XML reports, so it is added as a failure here.
+          hung = sorted(t for t in consistent if not any(t.endswith(x) for x in xml_failed))
+          counts = collections.Counter()
+          for suite in suites:
+              counts.update(suites[suite].values())
+          detail = [{"name": k[1], "classname": k[0], "message": m} for (_, *k), m in sorted(failures.items())]
+          for t in hung:
+              parts = short(t).split("::")
+              detail.append(
+                  {
+                      "name": parts[-1],
+                      "classname": parts[-2] if len(parts) > 1 else "",
+                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[short(t)]} timeouts of 900 s)",
+                  }
+              )
+          results = {"passed": counts["passed"], "failed": counts["failed"] + len(hung), "skipped": counts["skipped"]}
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("test_results=" + json.dumps(results) + "\n")
+              f.write("failed_tests_detail=" + json.dumps(detail) + "\n")
           PY
 
       - name: Upload test reports
