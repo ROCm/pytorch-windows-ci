@@ -19,14 +19,9 @@ How it fits together:
 
 Project Status: Active Development
 
-- The build job builds the PyTorch wheel on the Windows runners against ROCm 10.1.0 from the stable package index.
-- The test job installs the wheel and runs the `test_torch`, `test_cuda`, `test_autograd`, `test_unary_ufuncs` and `test_binary_ufuncs` suites. There is no skip list: tests that cannot pass on Windows are to be skipped upstream, so the job fails while they fail. The run summary lists the failed and hung tests.
-- The workflow reports the build and test results to the CRCR relay. Level L2 has not been requested yet.
-- Known issues:
-  - Runners sometimes lose their connection to GitHub during a job ("The self-hosted runner lost communication with the server"). The infrastructure team is investigating.
-  - CMake is kept below version 4.5 in `build_pytorch_rocm.py`, because newer versions stop the HIP configure step with "mixed frontend variants" (see [ROCm/TheRock#10421](https://github.com/ROCm/TheRock/issues/10421)).
-  - `TestAmdSmiImport` (3 tests) fails on Windows because it reads `/proc/self/maps`, and `TestCuda.test_fixed_cuda_assert_async` hangs until the timeout.
-  - The test stage of the scheduled runs reaches its 120 minute limit, because `test_cuda` stops producing output after a failure in `TestHostMemPool`. This is being investigated.
+- The nightly build workflow builds the PyTorch wheel on the Windows runners against ROCm 10.1.0 from the stable package index.
+- The test job runs PyTorch's `inductor` test config the way upstream's Linux ROCm CI runs it (`test_inductor_shard` in `.ci/pytorch/test.sh`), split into 8 shards by default (the `num_test_shards` input). Upstream's disabled-test and slow-test lists apply. The list of tests that must pass, and of known failures, is still to be agreed.
+- The connection to CRCR is being set up. The first step is a hello-world workflow that prints the events this repository receives.
 
 ## Prerequisites
 
@@ -82,11 +77,7 @@ The workflows are in `.github/workflows/`:
 | `pr-security-scan.yml`            | Security scan of the lines a pull request changes                                                             | Pull requests                                                                                               |
 | `weekly-security-scan.yml`        | Security scan of the repository                                                                               | Weekly                                                                                                      |
 
-To build a specific upstream commit, open the **Actions** tab, choose `windows-pytorch-rocm.yml`, select **Run workflow**, and enter the 40-character commit SHA in the `sha` input. Leave it empty to build the tip of the default branch of the chosen repository. The other inputs set the repository (`pytorch/pytorch` or `ROCm/pytorch`), the GPU targets, the Python and ROCm versions, the package index, the number of parallel compile jobs, and the runner labels. A manual run does not report to CRCR.
-
-Every run builds and tests on two sets of runners, `xsj-dispatch` and DevLab dispatch, in two chains of jobs that do not wait for each other (`Build` and `Test`, and `Build (DevLab)` and `Test (DevLab)`). Only the `xsj-dispatch` chain is reported to CRCR. Set `run_devlab` to false in a manual run to skip the DevLab chain.
-
-The test job uploads its reports as the artifact `test-reports-py3.12`, and its run summary lists the failed and hung tests.
+To build a specific upstream commit, open the **Actions** tab, choose the workflow, select **Run workflow**, and enter the 40-character commit SHA in the `sha` input. A branch or tag name also works, for example to test the branch of a pull request that lives in `ROCm/pytorch`. Leave it empty to build the tip of `main`. The other inputs set the GPU targets, the ROCm version and package index, the number of parallel compile jobs, and the runner labels.
 
 To have an upstream pull request reach this repository, add the label `ciflow/crcr/rocm-windows-ci` to it in `pytorch/pytorch`.
 

@@ -4,23 +4,47 @@
 # Windows PyTorch (ROCm) tests (reusable).
 #
 # Installs the wheel that the build workflow uploaded in the same run, together with the ROCm
-# packages, and runs five PyTorch test suites on a Windows runner with a Radeon GPU: test_torch,
-# test_cuda, test_unary_ufuncs, test_binary_ufuncs and test_autograd, with test/run_test.py. It has
-# no trigger of its own and decides nothing: the calling workflow passes the commit that was built
-# and every setting, and all of them are required, so nothing is defaulted here.
+# packages and triton-windows, and runs PyTorch's `inductor` test config the way upstream's Linux
+# ROCm CI runs it (.ci/pytorch/test.sh, test_inductor_shard), split into `num_test_shards` jobs on
+# Windows runners with a Radeon GPU. It has no trigger of its own and decides nothing: the calling
+# workflow passes the commit that was built and every setting, and all of them are required, so
+# nothing is defaulted here.
+#   - each shard runs, as test_inductor_shard does with `--shard <shard> <num_test_shards>`:
+#       1. tools/dynamo/verify_dynamo.py
+#       2. test/run_test.py --inductor --include test_modules test_ops test_ops_gradients test_torch
+#       3. test/run_test.py --include inductor/test_torchinductor inductor/test_torchinductor_opinfo
+#          inductor/test_aot_inductor inductor/test_cpu_select_algorithm
+#       4. on shard 1 only (ROCm only upstream): inductor/test_origami with max-autotune and origami on
+#     run_test.py splits the files across the shards by the test times that upstream CI publishes
+#     (tools/stats/export_test_times.py, as upstream's build does). No time is published for this
+#     build environment, so run_test.py uses trunk's times of the `inductor` config.
+#   - upstream also installs torchvision and collects tlparse output; neither is done here (there
+#     is no torchvision wheel built against this torch), so the tests that need torchvision skip
 #   - the test files come from the same commit as the wheel (pytorch_ref); the job stops if the
 #     wheel reports another commit
-#   - the ROCm SDK is installed with `rocm[libraries,devel,device-<arch>...]` and expanded with
-#     `python -m rocm_sdk init`; the tests that JIT-compile a C++ extension need the MSVC
-#     environment and the ROCm SDK's clang-cl as CC and CXX, as the build job uses them
-#   - no test is skipped here. Tests that cannot pass on Windows are to be skipped upstream, so
-#     the job is red while they fail: at the time of writing the 3 TestAmdSmiImport tests
-#     (Linux-only, they read /proc/self/maps), and TestCuda::test_fixed_cuda_assert_async, which
-#     hangs until the 900 s timeout, three times (about 45 minutes), because device-side asserts
-#     do not reach the host on Windows ROCm
-# The reports are uploaded as the artifact test-reports-py<python_version><artifact_suffix>, and the run summary
-# lists the failed tests, the tests that hung and the tests that needed a rerun. The counts and
-# the failed tests are also workflow outputs, for the job that reports to the CRCR relay.
+#   - triton-windows is installed from PyPI at the version the commit names in
+#     .ci/docker/triton_windows_version.txt (`triton-windows~=<version>`, the requirement that
+#     .ci/pytorch/binary_populate_env.sh gives the Windows ROCm wheels). A commit without the file
+#     gets no Triton, and its GPU Inductor tests fail or skip
+#   - CI is unset for the tests, and the CI behaviour that matters is turned on by hand: on Windows
+#     with CI set, test_torchinductor_opinfo, test_aot_inductor and 9 other Inductor test files
+#     exit at import without running a test (`if IS_WINDOWS and IS_CI:`). run_test.py downloads
+#     the disabled-test list and passes --import-slow-tests and --import-disabled-tests only under
+#     CI, so the job downloads the list with the same function and passes the flags itself, and
+#     also --save-xml and --pipe-logs. Differences that remain: @periodic tests are not skipped,
+#     and test-file timeouts from the test times (--enable-timeout) are off
+#   - TORCHINDUCTOR_WINDOWS_TESTS=1: without it the Dynamo and Inductor test files return from
+#     run_tests() on Windows without running anything (torch/_dynamo/test_case.py)
+#   - run_test.py's Windows blocklist is ignored (--ignore-win-blocklist): for CUDA SM 8.9 and
+#     later it lists test_ops and test_modules, and a Radeon GPU's (major, minor) capability counts
+#     as later. The match is by prefix, so test_ops takes test_ops_gradients with it
+#   - the ROCm SDK's clang-cl is the C++ compiler of the Inductor CPU code; CC and CXX are left
+#     unset so that Inductor and Triton pick their own default, as for a wheel user
+# The reports of every shard are uploaded as the artifact
+# test-reports-py<python_version>-inductor-<shard>-<num_test_shards>. The summary job merges them:
+# the run summary lists the failed tests, the tests that hung and the tests that needed a rerun,
+# and the counts and the failed tests are workflow outputs, for the job that reports to the CRCR
+# relay.
 
 name: Windows PyTorch ROCm test (reusable)
 
@@ -59,33 +83,58 @@ on:
         description: Runner labels as a JSON array.
         required: true
         type: string
-      artifact_suffix:
-        description: >-
-          Appended to the name of the test reports artifact, so that the legs of a runner matrix do not
-          collide. Empty for a single leg. Not required, because an empty value is the normal case.
-        required: false
+      num_test_shards:
+        description: Number of shards (jobs) to split the inductor test config into, 1 to 16.
+        required: true
         type: string
-        default: ""
 
     outputs:
       test_results:
-        description: JSON with the counts of passed, failed and skipped tests.
-        value: ${{ jobs.test.outputs.test_results }}
+        description: JSON with the counts of passed, failed and skipped tests, over all shards.
+        value: ${{ jobs.summary.outputs.test_results }}
       failed_tests_detail:
-        description: JSON array with the name, class and message of every failed test, including the tests that hung.
-        value: ${{ jobs.test.outputs.failed_tests_detail }}
+        description: JSON array with the name, class and message of every failed test, including the tests that hung, over all shards.
+        value: ${{ jobs.summary.outputs.failed_tests_detail }}
 
 permissions:
   contents: read
 
 jobs:
-  test:
-    name: Test | ${{ inputs.rocm_arch }}
-    runs-on: ${{ fromJSON(inputs.runner_labels) }}
-    timeout-minutes: 150
+  shards:
+    name: Test shards
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
-      test_results: ${{ steps.summary.outputs.test_results }}
-      failed_tests_detail: ${{ steps.summary.outputs.failed_tests_detail }}
+      shards: ${{ steps.shards.outputs.shards }}
+    steps:
+      - name: List the shards
+        id: shards
+        env:
+          NUM_TEST_SHARDS: ${{ inputs.num_test_shards }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${NUM_TEST_SHARDS}" =~ ^[0-9]+$ ]] || [ "${NUM_TEST_SHARDS}" -lt 1 ] || [ "${NUM_TEST_SHARDS}" -gt 16 ]; then
+            echo "::error::num_test_shards must be a number from 1 to 16, not '${NUM_TEST_SHARDS}'"
+            exit 1
+          fi
+          SHARDS="$(jq -cn --argjson n "${NUM_TEST_SHARDS}" '[range(1; $n + 1)]')"
+          echo "shards=${SHARDS}" >> "$GITHUB_OUTPUT"
+          echo "Shards: ${SHARDS}"
+
+  test:
+    name: Test inductor ${{ matrix.shard }}/${{ inputs.num_test_shards }} | ${{ inputs.rocm_arch }}
+    needs: shards
+    runs-on: ${{ fromJSON(inputs.runner_labels) }}
+    # Upstream gives a ROCm test job 300 minutes and its test step 30 minutes less
+    # (_rocm-test.yml in pytorch/pytorch). Here the steps before the tests take up to about
+    # 25 minutes (downloading the wheel alone took 16 to 19 minutes), so the job gets 360 minutes
+    # and the test step 300, which leaves time for the reports to be uploaded when the test step
+    # times out. See the test step for the expected duration of a shard.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.shards.outputs.shards) }}
     env:
       PYTORCH_REPOSITORY: ${{ inputs.pytorch_repository }}
       PYTORCH_REF: ${{ inputs.pytorch_ref }}
@@ -94,6 +143,9 @@ jobs:
       ROCM_VERSION: ${{ inputs.rocm_version }}
       ROCM_INDEX_URL: ${{ inputs.rocm_index_url }}
       TEST_SOURCE_DIR: C:/pytorch
+      TEST_CONFIG: inductor
+      SHARD_NUMBER: ${{ matrix.shard }}
+      NUM_TEST_SHARDS: ${{ inputs.num_test_shards }}
       OPENBLAS_NUM_THREADS: "1"
       PYTORCH_NUM_PYTEST_RERUNS: "2"
     defaults:
@@ -184,6 +236,7 @@ jobs:
 
       - name: Install test requirements
         run: |
+          set -euo pipefail
           python -m pip install pytest pytest-timeout pytest-xdist expecttest hypothesis ninja numpy psutil
           python -m pip install -r "${TEST_SOURCE_DIR}/.ci/docker/requirements-ci.txt"
           # requirements-ci.txt only says redis>=4.0.0, which installs redis 8.2.0. Its connection.py
@@ -192,6 +245,17 @@ jobs:
           # failed every test that imports torch._inductor in its setup (first run of this
           # experiment). redis 7.1.0 does not have the line.
           python -m pip install "redis==7.1.0"
+          # Triton for Inductor's GPU code: the requirement that binary_populate_env.sh puts on the
+          # Windows ROCm wheels (triton-windows~=<.ci/docker/triton_windows_version.txt>). This
+          # build does not go through that script, so the wheel does not pull it in.
+          TRITON_WINDOWS_VERSION_FILE="${TEST_SOURCE_DIR}/.ci/docker/triton_windows_version.txt"
+          if [ -f "${TRITON_WINDOWS_VERSION_FILE}" ]; then
+            TRITON_WINDOWS_VERSION="$(tr -d '[:space:]' < "${TRITON_WINDOWS_VERSION_FILE}")"
+            python -m pip install "triton-windows~=${TRITON_WINDOWS_VERSION}"
+            python -c "import triton; print('triton', triton.__version__, triton.__file__)"
+          else
+            echo "::warning::${PYTORCH_REPOSITORY}@${PYTORCH_REF} has no .ci/docker/triton_windows_version.txt: triton-windows is not installed, and Inductor has no GPU backend"
+          fi
 
       - name: GPU smoke check
         timeout-minutes: 10
@@ -205,11 +269,13 @@ jobs:
           print("matmul on the GPU ok:", float((a @ a).sum()))
           PY
 
-      # The MSVC environment and the compiler settings below are what the build job uses. The JIT
-      # experiment (run 45247530615) showed they are what the 8 JIT-extension tests need.
+      # clang-cl needs the MSVC headers and libraries.
       - name: Configure MSVC
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
+      # CC and CXX stay unset: Inductor picks the ROCm SDK's clang-cl for its CPU code on
+      # Windows ROCm builds by itself (cpp_builder.get_cpp_compiler), and Triton picks its own
+      # compiler for its launchers, as for a user of the wheel.
       - name: Compiler settings from the ROCm SDK
         run: |
           set -euo pipefail
@@ -217,11 +283,7 @@ jobs:
           ROOT="$(cygpath -u "${ROOT_W}")"
           LLVM_BIN="${ROOT}/lib/llvm/bin"
           test -f "${LLVM_BIN}/clang-cl.exe"
-          {
-            echo "CC=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
-            echo "CXX=$(cygpath -w "${LLVM_BIN}/clang-cl.exe")"
-            echo "HIP_CLANG_PATH=$(cygpath -m "${LLVM_BIN}")"
-          } >> "$GITHUB_ENV"
+          echo "HIP_CLANG_PATH=$(cygpath -m "${LLVM_BIN}")" >> "$GITHUB_ENV"
           if [ -d "${ROOT}/lib/llvm/amdgcn/bitcode" ]; then
             echo "HIP_DEVICE_LIB_PATH=$(cygpath -w "${ROOT}/lib/llvm/amdgcn/bitcode")" >> "$GITHUB_ENV"
           fi
@@ -239,36 +301,129 @@ jobs:
           print("device:", torch.cuda.get_device_name(0))
           PY
 
-      - name: Run tests
-        timeout-minutes: 120
+      # What upstream CI gets before its tests: the test times that run_test.py shards by (the
+      # build runs tools/stats/export_test_times.py) and the disabled-test list (run_test.py
+      # downloads it under CI, which is unset for the tests here). No time is published for this
+      # build environment, so run_test.py uses trunk's times for the `inductor` config. As
+      # upstream, a failed download does not stop the tests: run_test.py then shards round robin,
+      # and no test is disabled.
+      - name: Download the test times and the disabled-test list
+        timeout-minutes: 5
         run: |
-          export CI=1
-          # run_test.py only uses this for the slow flag, target determination (off for xpu and
-          # onnx), the test-times key and the report metadata. It selects no ROCm or Linux path:
-          # the ROCm behavior comes from PYTORCH_TEST_WITH_ROCM below.
+          set -euo pipefail
+          cd "${TEST_SOURCE_DIR}"
+          python tools/stats/export_test_times.py
+          python -c "from tools.stats.import_test_stats import get_disabled_tests; print('disabled tests:', len(get_disabled_tests(dirpath='test')))"
+          for FILE in .additional_ci_files/test-times.json .additional_ci_files/test-class-times.json test/.pytorch-disabled-tests.json; do
+            if [ -f "${FILE}" ]; then ls -l "${FILE}"; else echo "::warning::${FILE} could not be downloaded"; fi
+          done
+
+      - name: Verify Dynamo and Inductor
+        timeout-minutes: 15
+        run: |
+          cd "${TEST_SOURCE_DIR}"
+          python tools/dynamo/verify_dynamo.py
+
+      # Expected duration: upstream's `inductor` times total 562 minutes for these files, and the
+      # Windows gfx1151 test host took 974 minutes for the same files (1.7 times as long). With 8
+      # shards the longest shard is then about 140 minutes; with 6, about 180; with 4, about 260.
+      - name: Run the inductor test config
+        timeout-minutes: 300
+        run: |
+          # GitHub sets CI=true. On Windows with CI set, test_torchinductor_opinfo,
+          # test_aot_inductor and other Inductor test files exit at import (`if IS_WINDOWS and
+          # IS_CI:`), so CI is unset, and the CI flags that matter are passed by hand below.
+          unset CI
+          # run_test.py uses this for the test-times key, the slow flag and the report metadata.
           export BUILD_ENVIRONMENT="win-rocm-py${PYTHON_VERSION}"
           export PYTORCH_TEST_WITH_ROCM=1
+          # From .ci/pytorch/test.sh for a ROCm build: only the GPU variants of device-generic
+          # tests, no GENERIC (accelerator-free) classes, serialization debug asserts, and a
+          # bound on Inductor compile workers waiting for a stuck Triton compile.
           export PYTORCH_TESTING_DEVICE_ONLY_FOR=cuda
-          export PYTORCH_PRINT_REPRO_ON_FAILURE=0
+          export PYTORCH_TEST_EXCLUDE_HW_CLASSIFICATION=GENERIC
           export TORCH_SERIALIZATION_DEBUG=1
-          export TEST_CONFIG=default
+          export TORCHINDUCTOR_COMPILE_WORKER_WAIT_TIMEOUT=300
+          # Upstream ROCm jobs use 16 compile workers. Windows starts each worker as a new process
+          # (spawn, no copy-on-write), and the runner VM has 16 CPUs and 32 GB of RAM, so 8.
+          export TORCHINDUCTOR_COMPILE_THREADS=8
+          # Without it the Dynamo and Inductor test files run nothing on Windows.
+          export TORCHINDUCTOR_WINDOWS_TESTS=1
+          # The hypothesis settings that CI gets (common_utils.py loads them when CI is set).
+          export PYTORCH_HYPOTHESIS_PROFILE=pytorch_ci
+          export PYTORCH_PRINT_REPRO_ON_FAILURE=0
           export PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL=1
           export MIOPEN_CUSTOM_CACHE_DIR="$(cygpath -w "$(mktemp -d)")"
           export PYTHONPATH="$(cygpath -w "${TEST_SOURCE_DIR}/test")"
           cd "${TEST_SOURCE_DIR}"
-          python test/run_test.py --keep-going --verbose \
-            --include test_torch test_cuda test_unary_ufuncs test_binary_ufuncs test_autograd \
-            --timeout 900 --continue-on-collection-errors
+          # run_test.py options. --pipe-logs: the per-file logs that the summary reads, as under CI.
+          RUN_TEST_ARGS=(--verbose --keep-going --ignore-win-blocklist --pipe-logs)
+          # Options that run_test.py passes on to every test file. The first three are what
+          # run_test.py adds under CI (the slow-test and disabled-test lists, and the XML reports).
+          TEST_FILE_ARGS=(--import-slow-tests --import-disabled-tests --save-xml --timeout 900 --continue-on-collection-errors)
+          STATUS=0
+          # test_inductor_shard in .ci/pytorch/test.sh.
+          python test/run_test.py --inductor \
+            --include test_modules test_ops test_ops_gradients test_torch \
+            --shard "${SHARD_NUMBER}" "${NUM_TEST_SHARDS}" \
+            "${RUN_TEST_ARGS[@]}" "${TEST_FILE_ARGS[@]}" || STATUS=1
+          # Without --inductor: these files already compile with Inductor (nested Dynamo otherwise).
+          python test/run_test.py \
+            --include inductor/test_torchinductor inductor/test_torchinductor_opinfo inductor/test_aot_inductor inductor/test_cpu_select_algorithm \
+            --shard "${SHARD_NUMBER}" "${NUM_TEST_SHARDS}" \
+            "${RUN_TEST_ARGS[@]}" "${TEST_FILE_ARGS[@]}" || STATUS=1
+          # ROCm origami GEMM tests, on shard 1 only. max_autotune and origami are read when the
+          # Inductor config is imported, so they are set for the whole process.
+          if [ "${SHARD_NUMBER}" -eq 1 ]; then
+            TORCHINDUCTOR_MAX_AUTOTUNE=1 TORCHINDUCTOR_ORIGAMI=1 \
+              python test/run_test.py --include inductor/test_origami \
+              "${RUN_TEST_ARGS[@]}" "${TEST_FILE_ARGS[@]}" || STATUS=1
+          fi
+          exit "${STATUS}"
 
-      - name: Summary of the tests
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-reports-py${{ inputs.python_version }}-inductor-${{ matrix.shard }}-${{ inputs.num_test_shards }}
+          path: ${{ env.TEST_SOURCE_DIR }}/test/test-reports/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Remove the venv
+        if: always()
+        run: |
+          rm -rf "${VENV_DIR}" || true
+
+  summary:
+    name: Summary of the inductor tests
+    needs: test
+    # `always()` so that a failed or cancelled shard is summarized too.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      test_results: ${{ steps.summary.outputs.test_results }}
+      failed_tests_detail: ${{ steps.summary.outputs.failed_tests_detail }}
+    steps:
+      # Every shard's reports in one folder: the report file names are unique, so nothing is
+      # overwritten.
+      - name: Download the test reports of all shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: test-reports-py${{ inputs.python_version }}-inductor-*
+          merge-multiple: true
+          path: test-reports
+
+      - name: Summary of the inductor tests
         id: summary
         if: always()
         run: |
-          python - <<'PY'
+          python3 - <<'PY'
           import collections, glob, json, os, re
           import xml.etree.ElementTree as ET
 
-          reports = os.path.join(os.environ["TEST_SOURCE_DIR"], "test", "test-reports")
+          reports = "test-reports"
           rank = {"passed": 3, "failed": 2, "skipped": 1}
           suites = collections.defaultdict(dict)
           failures = {}
@@ -321,8 +476,10 @@ jobs:
           for suite in sorted(suites):
               c = collections.Counter(suites[suite].values())
               lines.append(f"| {suite} | {c['passed']} | {c['failed']} | {c['skipped']} |")
+          # GitHub limits a step summary and a job's outputs to 1 MB each: list at most 1000 failures.
+          failed = [f"- {s}: {k[0].split('.')[-1]}.{k[1]}: {m}" for (s, *k), m in sorted(failures.items())]
           lines += ["", "Failed tests (from the XML reports):"]
-          lines += [f"- {s}: {k[0].split('.')[-1]}.{k[1]}: {m}" for (s, *k), m in sorted(failures.items())] or ["- none"]
+          lines += failed[:1000] + [f"- ... and {len(failed) - 1000} more"] * (len(failed) > 1000) or ["- none"]
           lines += ["", "Tests that hung until the pytest timeout (these leave no result in the XML reports):"]
           lines += [f"- {t}: timed out {n} time(s)" for t, n in sorted(timeouts.items())] or ["- none"]
           lines += ["", "Tests reported as failed consistently by run_test.py (failed on every retry):"]
@@ -353,22 +510,10 @@ jobs:
                       "message": f"no result in the XML reports: the test hung or crashed ({timeouts[t]} timeouts of 900 s)",
                   }
               )
+          if len(detail) > 1000:
+              detail = detail[:1000] + [{"name": f"... and {len(detail) - 1000} more", "classname": "", "message": "see the test-reports artifacts"}]
           results = {"passed": counts["passed"], "failed": counts["failed"] + len(hung), "skipped": counts["skipped"]}
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
               f.write("test_results=" + json.dumps(results) + "\n")
               f.write("failed_tests_detail=" + json.dumps(detail) + "\n")
           PY
-
-      - name: Upload test reports
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-reports-py${{ inputs.python_version }}${{ inputs.artifact_suffix }}
-          path: ${{ env.TEST_SOURCE_DIR }}/test/test-reports/
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Remove the venv
-        if: always()
-        run: |
-          rm -rf "${VENV_DIR}" || true

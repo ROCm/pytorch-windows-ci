@@ -6,14 +6,27 @@
 # Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
 # with it, then calls the reusable test workflow (_windows-pytorch-rocm-test.yml) with the wheel
 # that the build uploaded.
-#   - cron: builds the tip of main of pytorch/pytorch when the run starts, 4 times a day, 5 hours
-#     apart: at 10:30, 15:30, 20:30 and 01:30 UTC. The 10:30 run is the nightly run (the first run
-#     after PyTorch updates its own nightly branch at 08:00 UTC); it is the one that reports to
-#     CRCR, and it has its own cron entry. If a run is still going when the next one starts,
-#     the newer run cancels it (see `concurrency` below).
-#   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
-#     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
-#     it is empty.
+#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 3 hours: at
+#     01:30, 04:30, 10:30, 13:30, 16:30, 19:30 and 22:30 UTC. The 10:30 run is the nightly run
+#     (the first run after PyTorch updates its own nightly branch at 08:00 UTC); it is the one
+#     that reports to CRCR, once the reporting jobs are added, and it has its own cron entry.
+#     Why these times: the infrastructure team traced the lost runners to Windows Update on the
+#     runner VMs, which restarts the machine and kills the job on it ("the runner lost
+#     communication with the server"). Every build that was running at about 09:15 to 09:30 UTC
+#     was lost (2026-11-20 to 2026-11-24, five builds that had run for about 50 minutes), and
+#     builds at other times finished. So no scheduled run is running between about 07:30 and
+#     10:00 UTC: a run takes about 75 minutes to build, and the last run before the gap starts at
+#     04:30. Once the infrastructure team has fixed the update window, the gap can be filled
+#     again. Pull request (CRCR) and manual runs cannot be scheduled and are lost when they run
+#     into that window.
+#     The test job runs the `inductor` test config in `num_test_shards` shards (8 by default),
+#     each about 2 to 3 hours of tests on one runner. With 3 runners a run takes longer than the
+#     3 hours between two cron runs, and a run that is still going (or still waiting for a
+#     runner) when the next one starts is cancelled by the newer run (see `concurrency` below).
+#   - manual (workflow_dispatch): builds the commit in the `sha` input, the tip of the branch (or
+#     the tag) given there instead of a SHA, or the tip of the default branch of the chosen
+#     repository (main for pytorch/pytorch, develop for ROCm/pytorch) when it is empty. A branch
+#     name is how to test the branch of a pull request that lives in ROCm/pytorch.
 #   - CRCR (repository_dispatch): builds the head commit of a pytorch/pytorch pull request. The
 #     relay sends an event for every pull request event in pytorch/pytorch, so every event starts
 #     a run, but the jobs only run when the pull request is not closed and carries the label
@@ -56,7 +69,7 @@ on:
           - "ROCm/pytorch"
         default: "pytorch/pytorch"
       sha:
-        description: "Commit SHA (40 characters) of pytorch_repository to build. Leave empty for the tip of its default branch."
+        description: "Commit SHA (40 characters), or branch or tag name, of pytorch_repository to build. Leave empty for the tip of its default branch."
         type: string
         required: false
         default: ""
@@ -87,14 +100,10 @@ on:
         description: Runner labels as a JSON array.
         type: string
         default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
-      run_devlab:
-        description: Also build and test on the DevLab dispatch runners.
-        type: boolean
-        default: true
-      devlab_runner_labels:
-        description: Runner labels of the DevLab dispatch runners, as a JSON array.
+      num_test_shards:
+        description: Number of test jobs to split the inductor test config into (1 to 16).
         type: string
-        default: '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]'
+        default: "8"
 
 run-name: >-
   Windows PyTorch ROCm build -
@@ -134,6 +143,8 @@ jobs:
       - name: Resolve the PyTorch SHA
         id: sha
         env:
+          # A commit SHA, or a branch or tag name. It is typed by hand, so it goes through an
+          # environment variable and is checked below.
           INPUT_SHA: ${{ inputs.sha }}
           # Only set for a CRCR event: the head commit of the pull request. It comes from another
           # repository, so it goes through an environment variable and is checked below.
@@ -142,16 +153,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [ -n "${INPUT_SHA}" ]; then
+          API="https://api.github.com/repos/${PYTORCH_REPOSITORY}"
+          if [[ "${INPUT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
             SHA="${INPUT_SHA}"
             echo "Using the SHA given as input: ${SHA}"
+          elif [ -n "${INPUT_SHA}" ]; then
+            # A branch or tag name: the characters git allows in a ref name that are safe in a URL.
+            if ! [[ "${INPUT_SHA}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Not a commit SHA, branch or tag name: '${INPUT_SHA}'"
+              exit 1
+            fi
+            SHA=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${API}/commits/${INPUT_SHA}" | jq -r '.sha')
+            echo "Tip of ${INPUT_SHA} of ${PYTORCH_REPOSITORY}: ${SHA}"
           elif [ -n "${PAYLOAD_SHA}" ]; then
             SHA="${PAYLOAD_SHA}"
             echo "Using the head commit of the CRCR pull request: ${SHA}"
           else
             # The default branch differs per repository: main for pytorch/pytorch, develop for
             # ROCm/pytorch (whose main branch is old).
-            API="https://api.github.com/repos/${PYTORCH_REPOSITORY}"
             BRANCH=$(curl -fsSL \
               -H "Authorization: Bearer ${GH_TOKEN}" \
               -H "Accept: application/vnd.github+json" \
@@ -202,6 +224,7 @@ jobs:
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
+      num_test_shards: ${{ inputs.num_test_shards || '8' }}
 
   build-devlab:
     name: Build (DevLab)
