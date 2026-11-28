@@ -31,8 +31,8 @@
 #     exit at import without running a test (`if IS_WINDOWS and IS_CI:`). run_test.py downloads
 #     the disabled-test list and passes --import-slow-tests and --import-disabled-tests only under
 #     CI, so the job downloads the list with the same function and passes the flags itself, and
-#     also --save-xml and --pipe-logs. Differences that remain: @periodic tests are not skipped,
-#     and test-file timeouts from the test times (--enable-timeout) are off
+#     also --save-xml, --pipe-logs and --enable-timeout (the per-file timeout from the test times,
+#     30 minutes for a sharded file). The difference that remains: @periodic tests are not skipped
 #   - TORCHINDUCTOR_WINDOWS_TESTS=1: without it the Dynamo and Inductor test files return from
 #     run_tests() on Windows without running anything (torch/_dynamo/test_case.py)
 #   - run_test.py's Windows blocklist is ignored (--ignore-win-blocklist): for CUDA SM 8.9 and
@@ -357,10 +357,11 @@ jobs:
           export PYTHONPATH="$(cygpath -w "${TEST_SOURCE_DIR}/test")"
           cd "${TEST_SOURCE_DIR}"
           # run_test.py options. --pipe-logs: the per-file logs that the summary reads, as under CI.
-          RUN_TEST_ARGS=(--verbose --keep-going --ignore-win-blocklist --pipe-logs)
+          # --enable-timeout: kill a test file from outside after the test-times based limit, as under CI.
+          RUN_TEST_ARGS=(--verbose --keep-going --ignore-win-blocklist --pipe-logs --enable-timeout)
           # Options that run_test.py passes on to every test file. The first three are what
           # run_test.py adds under CI (the slow-test and disabled-test lists, and the XML reports).
-          TEST_FILE_ARGS=(--import-slow-tests --import-disabled-tests --save-xml --timeout 900 --continue-on-collection-errors)
+          TEST_FILE_ARGS=(--import-slow-tests --import-disabled-tests --save-xml --continue-on-collection-errors)
           STATUS=0
           # test_inductor_shard in .ci/pytorch/test.sh.
           python test/run_test.py --inductor \
@@ -444,14 +445,8 @@ jobs:
                       if state == "failed":
                           failures[(suite,) + key] = message
 
-
-          def short(test_id):
-              """test/test_cuda.py::TestCuda::test_x and test_cuda.py::TestCuda::test_x name the same test."""
-              return test_id.split("/")[-1]
-
-
-          # What the XML reports cannot show: pytest-timeout kills the whole pytest process, so a test that
-          # hangs leaves no result in the XML at all, and a test that fails and then passes in the single-test
+          # What the XML reports cannot show: run_test.py's file timeout kills the whole pytest process, so a
+          # test that hangs leaves no result in the XML at all, and a test that fails and then passes in the single-test
           # retry of run_test.py counts as passed. Both are visible in the log files that run_test.py keeps.
           # The ids are normalized with short() so that the three kinds of log line agree on the key.
           consistent, timeouts, reruns = set(), collections.Counter(), set()
@@ -460,10 +455,10 @@ jobs:
                   for line in f:
                       m = re.match(r"FAILED CONSISTENTLY: (\S+)", line)
                       if m:
-                          consistent.add(short(m.group(1)))
-                      m = re.match(r"(\S+::\S+) \+{3,} Timeout \+{3,}", line)
+                          consistent.add(m.group(1))
+                      m = re.match(r"TIMED OUT: (\S+)", line)
                       if m:
-                          timeouts[short(m.group(1))] += 1
+                          timeouts[m.group(1).split("/")[-1]] += 1
                       m = re.match(r"(\S+::\S+) \('RERUN'", line)
                       if m:
                           reruns.add(short(m.group(1)))
@@ -480,8 +475,8 @@ jobs:
           failed = [f"- {s}: {k[0].split('.')[-1]}.{k[1]}: {m}" for (s, *k), m in sorted(failures.items())]
           lines += ["", "Failed tests (from the XML reports):"]
           lines += failed[:1000] + [f"- ... and {len(failed) - 1000} more"] * (len(failed) > 1000) or ["- none"]
-          lines += ["", "Tests that hung until the pytest timeout (these leave no result in the XML reports):"]
-          lines += [f"- {t}: timed out {n} time(s)" for t, n in sorted(timeouts.items())] or ["- none"]
+          lines += ["", "Tests that hung until the test-file timeout (these leave no result in the XML reports):"]
+          lines += [f"- {short(t)}: timed out {n} time(s)" for t, n in sorted(timeouts.items())] or ["- none"]
           lines += ["", "Tests reported as failed consistently by run_test.py (failed on every retry):"]
           lines += [f"- {t}" for t in sorted(consistent)] or ["- none"]
           xml_failed = {f"{k[0].split('.')[-1]}::{k[1]}" for (_, *k) in failures}
@@ -507,7 +502,7 @@ jobs:
                   {
                       "name": parts[-1],
                       "classname": parts[-2] if len(parts) > 1 else "",
-                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[t]} timeouts of 900 s)",
+                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[short(t)]} file timeouts)",
                   }
               )
           if len(detail) > 1000:
