@@ -265,10 +265,12 @@ jobs:
           rank = {"passed": 3, "failed": 2, "skipped": 1}
           suites = collections.defaultdict(dict)
           failures = {}
+          xml_seen = set()  # Class::test_name of every test that has a result in the XML reports
           for path in glob.glob(os.path.join(reports, "**", "*.xml"), recursive=True):
               suite = os.path.basename(os.path.dirname(path))
               for case in ET.parse(path).getroot().iter("testcase"):
                   key = (case.get("classname", ""), case.get("name", ""))
+                  xml_seen.add(f"{key[0].split('.')[-1]}::{key[1]}")
                   state, message = "passed", ""
                   for child in case:
                       if child.tag in ("failure", "error"):
@@ -280,27 +282,33 @@ jobs:
                       if state == "failed":
                           failures[(suite,) + key] = message
 
+
+          def short(test_id):
+              """test/test_cuda.py::TestCuda::test_x and test_cuda.py::TestCuda::test_x name the same test."""
+              return test_id.split("/")[-1]
+
+
           # What the XML reports cannot show: pytest-timeout kills the whole pytest process, so a test that
           # hangs leaves no result in the XML at all, and a test that fails and then passes in the single-test
           # retry of run_test.py counts as passed. Both are visible in the log files that run_test.py keeps.
+          # The ids are normalized with short() so that the three kinds of log line agree on the key.
           consistent, timeouts, reruns = set(), collections.Counter(), set()
           for path in glob.glob(os.path.join(reports, "*.log")):
               with open(path, encoding="utf-8", errors="replace") as f:
                   for line in f:
                       m = re.match(r"FAILED CONSISTENTLY: (\S+)", line)
                       if m:
-                          consistent.add(m.group(1))
+                          consistent.add(short(m.group(1)))
                       m = re.match(r"(\S+::\S+) \+{3,} Timeout \+{3,}", line)
                       if m:
-                          timeouts[m.group(1)] += 1
+                          timeouts[short(m.group(1))] += 1
                       m = re.match(r"(\S+::\S+) \('RERUN'", line)
                       if m:
-                          reruns.add(m.group(1))
+                          reruns.add(short(m.group(1)))
 
-
-          def short(test_id):
-              return test_id.split("/")[-1]
-
+          # A test that timed out (or that run_test.py gave up on) and has no result in the XML reports is a
+          # failure: either its retries failed too, or the run ended before the retry could finish.
+          hung = sorted(t for t in consistent | set(timeouts) if not any(t.endswith(x) for x in xml_seen))
 
           lines = ["| suite | passed | failed | skipped |", "| --- | ---: | ---: | ---: |"]
           for suite in sorted(suites):
@@ -309,13 +317,15 @@ jobs:
           lines += ["", "Failed tests (from the XML reports):"]
           lines += [f"- {s}: {k[0].split('.')[-1]}.{k[1]}: {m}" for (s, *k), m in sorted(failures.items())] or ["- none"]
           lines += ["", "Tests that hung until the pytest timeout (these leave no result in the XML reports):"]
-          lines += [f"- {short(t)}: timed out {n} time(s)" for t, n in sorted(timeouts.items())] or ["- none"]
+          lines += [f"- {t}: timed out {n} time(s)" for t, n in sorted(timeouts.items())] or ["- none"]
           lines += ["", "Tests reported as failed consistently by run_test.py (failed on every retry):"]
-          lines += [f"- {short(t)}" for t in sorted(consistent)] or ["- none"]
+          lines += [f"- {t}" for t in sorted(consistent)] or ["- none"]
           xml_failed = {f"{k[0].split('.')[-1]}::{k[1]}" for (_, *k) in failures}
           flaky = sorted(t for t in reruns - consistent if not any(t.endswith(x) for x in xml_failed))
           lines += ["", "Tests that were rerun and passed only in a later attempt:"]
-          lines += [f"- {short(t)}" for t in flaky] or ["- none"]
+          lines += [f"- {t}" for t in flaky] or ["- none"]
+          lines += ["", "Tests without a result that count as failed in the report to CRCR (hung or crashed):"]
+          lines += [f"- {t}" for t in hung] or ["- none"]
           text = "\n".join(lines)
           print(text)
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
@@ -323,18 +333,17 @@ jobs:
 
           # What the CRCR relay is sent (the step outputs test_results and failed_tests_detail). A test that
           # hung or crashed has no result in the XML reports, so it is added as a failure here.
-          hung = sorted(t for t in consistent if not any(t.endswith(x) for x in xml_failed))
           counts = collections.Counter()
           for suite in suites:
               counts.update(suites[suite].values())
           detail = [{"name": k[1], "classname": k[0], "message": m} for (_, *k), m in sorted(failures.items())]
           for t in hung:
-              parts = short(t).split("::")
+              parts = t.split("::")
               detail.append(
                   {
                       "name": parts[-1],
                       "classname": parts[-2] if len(parts) > 1 else "",
-                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[short(t)]} timeouts of 900 s)",
+                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[t]} timeouts of 900 s)",
                   }
               )
           results = {"passed": counts["passed"], "failed": counts["failed"] + len(hung), "skipped": counts["skipped"]}
