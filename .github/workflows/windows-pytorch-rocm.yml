@@ -35,8 +35,11 @@
 # test workflow.
 # A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
 # only (workflow_dispatch can be pointed at another branch once the workflow is on main).
-# The result is reported to the CRCR relay by two jobs at the end (build and test), for a CRCR
-# pull request event and for the nightly run (the cron entry at 10:30 UTC, the one that reports);
+# The result is reported to the CRCR relay by jobs of their own, not by the build and test jobs. For a
+# CRCR pull request event, build and test are each reported twice, as the relay requires: `in_progress`
+# when the stage starts and `completed` when it ends (the relay rejects a `completed` that has no
+# `in_progress` before it). The nightly run (the cron entry at 10:30 UTC, the one that reports) sends
+# `completed` only, which is all the relay accepts for a nightly run;
 # manual runs and the other cron runs report nothing. The relay shows the reports on the HUD
 # page of this repository from trust level L2 on; at L1 it accepts them and ignores them.
 
@@ -198,9 +201,45 @@ jobs:
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
 
+  report-build-start:
+    name: Report the build start to CRCR
+    needs: resolve-sha
+    # CRCR pull request events only (and only a pull request that is built: resolve-sha ran). Runs next
+    # to the build job, which takes over an hour, so the `completed` report always comes after it.
+    if: github.event_name == 'repository_dispatch' && needs.resolve-sha.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
+    permissions:
+      id-token: write
+    steps:
+      - name: Send in_progress for the build to the relay
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@e74130a356eb17e3431571bc3af15c20ba88b6e6 # main
+        with:
+          status: in_progress
+          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
+
+  report-test-start:
+    name: Report the test start to CRCR
+    needs: [resolve-sha, build]
+    # CRCR pull request events only, once the build succeeded (the test job needs its wheel). Runs next to
+    # the test job, so the test row starts when the stage is queued.
+    if: github.event_name == 'repository_dispatch' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
+    permissions:
+      id-token: write
+    steps:
+      - name: Send in_progress for the test to the relay
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@e74130a356eb17e3431571bc3af15c20ba88b6e6 # main
+        with:
+          status: in_progress
+          job-name: ${{ format('win-rocm-py{0} / test', inputs.python_version || '3.12') }}
+
   report-build:
     name: Report the build to CRCR
-    needs: [resolve-sha, build]
+    needs: [resolve-sha, build, report-build-start]
     # Terminal job: nothing depends on it, so a relay problem can never skip a build or a test.
     # `always()` so that a failed or cancelled build or test is reported too. It reports a CRCR
     # pull request event (the relay reads the pull request from the event) and the nightly run, and
@@ -228,7 +267,7 @@ jobs:
 
   report-test:
     name: Report the tests to CRCR
-    needs: [resolve-sha, build, test]
+    needs: [resolve-sha, build, test, report-test-start]
     # Terminal job: nothing depends on it, so a relay problem can never skip a build or a test.
     # `always()` so that a failed or cancelled build or test is reported too. It reports a CRCR
     # pull request event (the relay reads the pull request from the event) and the nightly run, and
@@ -236,7 +275,7 @@ jobs:
     # nightly run is the cron entry at 10:30 UTC: one report a day, for one commit of main. The
     # relay keys the HUD by commit, so the other cron runs (different commits) are not reported.
     if: >-
-      always() && needs.resolve-sha.result == 'success' &&
+      always() && needs.resolve-sha.result == 'success' && needs.test.result != 'skipped' &&
       (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
     runs-on: ubuntu-latest
     timeout-minutes: 10
