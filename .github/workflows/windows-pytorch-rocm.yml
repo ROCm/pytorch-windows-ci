@@ -9,19 +9,8 @@
 #   - cron: builds the tip of main of pytorch/pytorch when the run starts, 4 times a day, 5 hours
 #     apart: at 10:30, 15:30, 20:30 and 01:30 UTC. The 10:30 run is the nightly run (the first run
 #     after PyTorch updates its own nightly branch at 08:00 UTC); it is the one that reports to
-#     CRCR, and it has its own cron entry. A run takes about 75 minutes to build and then up to 2
-#     hours to test (the test step has a 120 minute limit): about 3.5 hours at most, plus the wait
-#     for a runner, so it ends before the next run starts. With 3 hours between runs, the next run
-#     cancelled the test stage of every run (2026-11-29 to 2026-11-30).
-#     There is no run between 01:30 and 10:30 UTC: the 06:30 slot of a 5-hour cadence is skipped
-#     on purpose. The infrastructure team traced lost runners to Windows Update on the runner VMs at
-#     about 09:15 to 09:30 UTC: every build running then was lost (five builds, 2026-11-20 to
-#     2026-11-24). No runner was lost in the 09:00 UTC hour from 2026-11-26 to 2026-11-30, but runners
-#     are also lost at other hours, so this gap only avoids that one window. Once the infrastructure
-#     team confirms the update window is fixed, the 06:30 run can be added. Pull request (CRCR) and
-#     manual runs cannot be scheduled and are lost when they run into a bad window.
-#     If a run is still going when the next one starts, the newer run cancels it (see
-#     `concurrency` below).
+#     CRCR, and it has its own cron entry. If a run is still going when the next one starts, 
+#     the newer run cancels it (see `concurrency` below).
 #   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
 #     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
 #     it is empty.
@@ -103,7 +92,7 @@ run-name: >-
 # newer event for the same pull request (a new commit, or the pull request being closed) cancels
 # the run in progress.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.client_payload.payload.pull_request.number || github.ref_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}-${{ github.event_name == 'schedule' }}
+  group: ${{ github.workflow }}-${{ github.event.client_payload.payload.pull_request.number || github.ref_name }}-${{ github.ref_type == 'branch' && github.sha }}-${{ github.event_name == 'workflow_dispatch' && github.run_id }}-${{ github.event_name == 'schedule' }}
   cancel-in-progress: true
 
 permissions:
