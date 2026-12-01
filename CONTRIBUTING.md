@@ -1,4 +1,4 @@
-# Contributing to rocm-repo-template
+# Contributing to pytorch-windows-ci
 
 We are enthusiastic about contributions to our code and documentation. Please
 feel free to file issues where documentation or functionality is lacking or,
