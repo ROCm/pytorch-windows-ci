@@ -1,14 +1,3 @@
-# Template Note - Remove this note after customization.
-
-This file provides the standard ROCm contribution guidelines template.
-Repository maintainers should review and customize this document to reflect
-repository-specific development, testing, review, and contribution requirements.
-
-This is a template repository, replace repository-specific links with
-placeholders to ensure repository owners customize them.
-
-Define contribution expectations and development workflow
-
 # Contributing to rocm-repo-template
 
 We are enthusiastic about contributions to our code and documentation. Please
