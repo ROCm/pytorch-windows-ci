@@ -96,9 +96,7 @@ Please follow [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## Maintainers
 
-| Role           | Contact               |
-| -------------- | --------------------- |
-| Technical Lead | TODO: Add maintainers |
+Refer to [CODEOWNERS](.github/CODEOWNERS) 
 
 ## License
 
