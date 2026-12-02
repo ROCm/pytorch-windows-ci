@@ -9,7 +9,7 @@
 #   - cron: builds the tip of main of pytorch/pytorch when the run starts, 4 times a day, 5 hours
 #     apart: at 10:30, 15:30, 20:30 and 01:30 UTC. The 10:30 run is the nightly run (the first run
 #     after PyTorch updates its own nightly branch at 08:00 UTC); it is the one that reports to
-#     CRCR, and it has its own cron entry. If a run is still going when the next one starts, 
+#     CRCR, and it has its own cron entry. If a run is still going when the next one starts,
 #     the newer run cancels it (see `concurrency` below).
 #   - manual (workflow_dispatch): builds the commit in the `sha` input, or the tip of the default
 #     branch of the chosen repository (main for pytorch/pytorch, develop for ROCm/pytorch) when
