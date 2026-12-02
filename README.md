@@ -96,7 +96,7 @@ Please follow [SECURITY.md](SECURITY.md) for reporting vulnerabilities.
 
 ## Maintainers
 
-Refer to [CODEOWNERS](.github/CODEOWNERS) 
+Refer to [CODEOWNERS](.github/CODEOWNERS)
 
 ## License
 
