@@ -44,6 +44,13 @@ import threading
 import time
 from pathlib import Path
 
+# PyTorch's requirements-build.txt only says cmake>=3.27, so every fresh environment gets the newest
+# CMake. CMake 4.5 (4.5.1 in our builds from 2026-12-01) stops the HIP configure step with "The current configuration
+# uses the Clang compiler tool with mixed frontend variants (GNU and MSVC CL like)" because the HIP
+# compiler is clang (GNU-like) while the C and C++ compilers are clang-cl (MSVC-like). Four builds
+# failed that way; the last good build used CMake 4.4.5. Stay below 4.5 until PyTorch or CMake fixes it.
+CMAKE_REQUIREMENT = "cmake>=3.27,<4.5"
+
 # ROCm libraries that torch/_rocm_init.py preloads on Windows. The names are the
 # "shortnames" understood by rocm_sdk.initialize_process().
 WINDOWS_PRELOADS = [
@@ -595,7 +602,9 @@ def main():
         [py, "-m", "pip", "install", "-r", source_dir / "requirements.txt"],
         cwd=source_dir,
     )
-    backend = [py, "-m", "pip", "install", "build"]
+    # CMAKE_REQUIREMENT goes in the same command as requirements-build.txt, so that pip picks one CMake
+    # that satisfies both, and downgrades a newer one that is already installed.
+    backend = [py, "-m", "pip", "install", "build", CMAKE_REQUIREMENT]
     if (source_dir / "requirements-build.txt").exists():
         backend += ["-r", source_dir / "requirements-build.txt"]
     run(backend, cwd=source_dir)
