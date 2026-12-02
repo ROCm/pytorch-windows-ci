@@ -44,6 +44,10 @@ import threading
 import time
 from pathlib import Path
 
+# Newer CMake fails the HIP configure step ("mixed frontend variants": clang for HIP, clang-cl for
+# C/C++), and requirements-build.txt does not bound it. Remove the upper bound once fixed upstream.
+CMAKE_REQUIREMENT = "cmake>=3.27,<4.5"
+
 # ROCm libraries that torch/_rocm_init.py preloads on Windows. The names are the
 # "shortnames" understood by rocm_sdk.initialize_process().
 WINDOWS_PRELOADS = [
@@ -595,7 +599,8 @@ def main():
         [py, "-m", "pip", "install", "-r", source_dir / "requirements.txt"],
         cwd=source_dir,
     )
-    backend = [py, "-m", "pip", "install", "build"]
+    # Same command as requirements-build.txt, so pip downgrades a newer CMake that is already installed.
+    backend = [py, "-m", "pip", "install", "build", CMAKE_REQUIREMENT]
     if (source_dir / "requirements-build.txt").exists():
         backend += ["-r", source_dir / "requirements-build.txt"]
     run(backend, cwd=source_dir)
