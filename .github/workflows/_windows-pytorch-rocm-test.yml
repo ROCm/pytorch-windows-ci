@@ -1,6 +1,9 @@
 # Copyright Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 
+# TEMPORARY EXPERIMENT, lives only on the branch exp-test-cuda-full: do not merge. It runs the tests to get the
+# complete list of test_cuda failures (see the comment in the test step).
+
 # Windows PyTorch (ROCm) tests (reusable).
 #
 # Installs the wheel that the build workflow uploaded in the same run, together with the ROCm
@@ -246,12 +249,100 @@ jobs:
           export TORCH_SERIALIZATION_DEBUG=1
           export TEST_CONFIG=default
           export PYTORCH_TEST_RUN_EVERYTHING_IN_SERIAL=1
+          # run_test.py writes the output of each pytest process to a log file and prints it into the job
+          # log only when the process ends. Unbuffered output keeps that file current, so that the
+          # progress lines below and the report after this step show where a stalled run is.
+          export PYTHONUNBUFFERED=1
           export MIOPEN_CUSTOM_CACHE_DIR="$(cygpath -w "$(mktemp -d)")"
           export PYTHONPATH="$(cygpath -w "${TEST_SOURCE_DIR}/test")"
           cd "${TEST_SOURCE_DIR}"
+          # Every 2 minutes: the size of the newest test log and its last line.
+          (
+            while sleep 120; do
+              LATEST="$(ls -t test/test-reports/*_toprint.log 2>/dev/null | head -n 1 || true)"
+              if [ -n "${LATEST}" ]; then
+                echo "[progress $(date -u +%H:%M:%SZ)] ${LATEST##*/}: $(wc -l < "${LATEST}") lines, last: $(tail -n 1 "${LATEST}" | cut -c1-150)"
+              fi
+            done
+          ) &
+          PROGRESS_PID=$!
+          trap 'kill ${PROGRESS_PID} 2>/dev/null || true' EXIT
+          # EXPERIMENT, not for merging: complete test_cuda results. The four other suites run first and
+          # test_cuda runs on its own afterwards. Each test gets 120 s instead of 900 s, so a hang (the
+          # 45 minute test_fixed_cuda_assert_async) costs 3 x 2 minutes. The 120 minute step limit is unchanged.
+          RC=0
           python test/run_test.py --keep-going --verbose \
-            --include test_torch test_cuda test_unary_ufuncs test_binary_ufuncs test_autograd \
-            --timeout 900 --continue-on-collection-errors
+            --include test_torch test_unary_ufuncs test_binary_ufuncs test_autograd \
+            --timeout 120 --continue-on-collection-errors || RC=$?
+          python test/run_test.py --keep-going --verbose \
+            --include test_cuda \
+            --timeout 120 --continue-on-collection-errors || RC=$?
+          exit "${RC}"
+
+      - name: Where the test time went
+        if: always()
+        run: |
+          python - <<'PY'
+          import collections, glob, os, re
+
+          reports = os.path.join(os.environ["TEST_SOURCE_DIR"], "test", "test-reports")
+          item_re = re.compile(r"^(\S+\.py::\S+)")
+          result_re = re.compile(r"^(?:PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR)\s+\[(\d+\.\d+)s\]\s*(\S.*)?$")
+          same_line_re = re.compile(r"^(\S+\.py::\S+) (?:PASSED|FAILED|SKIPPED|XFAIL|XPASS|ERROR|\('RERUN'.*?\)) +\[(\d+\.\d+)s\]")
+          timeout_re = re.compile(r"^(\S+\.py::\S+) \+{3,} Timeout \+{3,}")
+
+          lines_out = []
+          for path in sorted(glob.glob(os.path.join(reports, "*_toprint.log"))):
+              total = collections.Counter()  # seconds per test, over all attempts
+              attempts = collections.Counter()
+              timeouts = collections.Counter()
+              last_item = None
+              last_line = ""
+              n_lines = 0
+              n_sessions = 0
+              with open(path, encoding="utf-8", errors="replace") as f:
+                  for line in f:
+                      line = line.rstrip("\n")
+                      n_lines += 1
+                      if line.strip():
+                          last_line = line
+                      if "test session starts" in line:
+                          n_sessions += 1
+                      m = timeout_re.match(line)
+                      if m:
+                          timeouts[m.group(1)] += 1
+                          total[m.group(1)] += 120  # this experiment gives every test 120 s
+                          continue
+                      m = same_line_re.match(line)
+                      if m:
+                          total[m.group(1)] += float(m.group(2))
+                          attempts[m.group(1)] += 1
+                          last_item = m.group(1)
+                          continue
+                      m = result_re.match(line)
+                      if m and not m.group(2):  # a result line whose item name was printed on an earlier line
+                          if last_item:
+                              total[last_item] += float(m.group(1))
+                              attempts[last_item] += 1
+                          continue
+                      m = item_re.match(line)
+                      if m:
+                          last_item = m.group(1)
+              name = os.path.basename(path)
+              lines_out += [f"### {name}", "", f"{n_lines} lines, {n_sessions} pytest processes, {sum(attempts.values())} results, "
+                            f"{sum(timeouts.values())} timeouts. Time recorded in the results: {sum(total.values()) / 60:.1f} min.", ""]
+              lines_out += ["| seconds | attempts | timeouts | test |", "| ---: | ---: | ---: | --- |"]
+              for test, secs in total.most_common(15):
+                  lines_out.append(f"| {secs:.0f} | {attempts[test]} | {timeouts[test]} | {test} |")
+              lines_out += ["", f"Last line of the log (where the run was when the log ends): `{last_line[:200]}`", ""]
+
+          text = "\n".join(lines_out) if lines_out else "No *_toprint.log files found."
+          print(text)
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write("## Where the test time went\n\n" + text + "\n")
+          PY
 
       - name: Summary of the five suites
         id: summary
@@ -343,7 +434,7 @@ jobs:
                   {
                       "name": parts[-1],
                       "classname": parts[-2] if len(parts) > 1 else "",
-                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[t]} timeouts of 900 s)",
+                      "message": f"no result in the XML reports: the test hung or crashed ({timeouts[t]} timeouts of 120 s)",
                   }
               )
           results = {"passed": counts["passed"], "failed": counts["failed"] + len(hung), "skipped": counts["skipped"]}
