@@ -232,7 +232,7 @@ jobs:
           print("device:", torch.cuda.get_device_name(0))
           PY
 
-      - name: Run the five suites
+      - name: Run tests
         timeout-minutes: 120
         run: |
           export CI=1
@@ -253,7 +253,7 @@ jobs:
             --include test_torch test_cuda test_unary_ufuncs test_binary_ufuncs test_autograd \
             --timeout 900 --continue-on-collection-errors
 
-      - name: Summary of the five suites
+      - name: Summary of the tests
         id: summary
         if: always()
         run: |
