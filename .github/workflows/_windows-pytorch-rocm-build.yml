@@ -12,7 +12,8 @@
 #     .github/scripts/windows-build-env/setup-build-env.ps1 when the machine lacks them
 #   - the build itself is .github/scripts/windows-rocm-build/build_pytorch_rocm.py, which ends
 #     in `python -m build --wheel --no-isolation`
-# The wheel is uploaded as the artifact named by the output `artifact-name`.
+# The wheel is uploaded as the artifact named by the output `artifact-name`, with `artifact_suffix`
+# (empty by default) appended to the name.
 
 name: Windows PyTorch ROCm build (reusable)
 
@@ -51,6 +52,13 @@ on:
         description: Runner labels as a JSON array.
         required: true
         type: string
+      artifact_suffix:
+        description: >-
+          Appended to the name of the wheel artifact, so that the legs of a runner matrix do not collide.
+          Empty for a single leg. Not required, because an empty value is the normal case.
+        required: false
+        type: string
+        default: ""
     outputs:
       artifact-name:
         description: Name of the artifact that holds the wheel.
@@ -65,7 +73,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runner_labels) }}
     timeout-minutes: 240
     outputs:
-      artifact-name: pytorch-rocm-windows-wheels-py${{ inputs.python_version }}
+      artifact-name: pytorch-rocm-windows-wheels-py${{ inputs.python_version }}${{ inputs.artifact_suffix }}
     env:
       PYTHON_VERSION: ${{ inputs.python_version }}
       PYTORCH_REPOSITORY: ${{ inputs.pytorch_repository }}
@@ -229,7 +237,7 @@ jobs:
       - name: Upload wheels
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: pytorch-rocm-windows-wheels-py${{ env.PYTHON_VERSION }}
+          name: pytorch-rocm-windows-wheels-py${{ env.PYTHON_VERSION }}${{ inputs.artifact_suffix }}
           path: ${{ env.PACKAGE_DIST_DIR }}
           if-no-files-found: error
           retention-days: 14

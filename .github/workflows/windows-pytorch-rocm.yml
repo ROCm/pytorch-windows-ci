@@ -20,6 +20,9 @@
 #     ciflow/crcr/rocm-windows-ci. The label is what allows a pull request's code (which may come
 #     from a fork) to be built on the runners. A newer event for the same pull request cancels
 #     the build in progress.
+# The build and the test run once per leg of the `runner_matrix` input (one leg, on the usual runners,
+# unless a manual run gives more): a way to compare two sets of runners with the same commit. Cron and
+# CRCR events have no inputs and always run the default leg, so their reports are not affected.
 # The defaults of the settings are given once, in the `with:` of the build job below (cron and
 # CRCR events have no inputs). The wheel is uploaded by the build workflow and installed by the
 # test workflow.
@@ -79,10 +82,14 @@ on:
         description: Maximum parallel compile jobs (the R9700 VM has about 32 GB RAM).
         type: string
         default: "8"
-      runner_labels:
-        description: Runner labels as a JSON array.
+      runner_matrix:
+        description: >-
+          The runners to build and test on, as a JSON array with one object per leg: name (short, for
+          the job names), suffix (empty, or a dash and a name, appended to the artifact names so that the
+          legs do not collide), build_runner and test_runner (the runner labels, as JSON arrays). Give two
+          legs to compare two sets of runners. Tests run when every build leg has succeeded.
         type: string
-        default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
+        default: '[{"name":"xsj","suffix":"","build_runner":["self-hosted","Windows","xsj-dispatch","radeon-r9700"],"test_runner":["self-hosted","Windows","xsj-dispatch","radeon-r9700"]}]'
 
 run-name: >-
   Windows PyTorch ROCm build -
@@ -118,7 +125,46 @@ jobs:
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
       repository: ${{ steps.sha.outputs.repository }}
+      runner_matrix: ${{ steps.matrix.outputs.runner_matrix }}
     steps:
+      - name: Check the runner matrix
+        id: matrix
+        env:
+          # Cron and CRCR events have no inputs: they run the default leg.
+          RUNNER_MATRIX: ${{ inputs.runner_matrix || '[{"name":"xsj","suffix":"","build_runner":["self-hosted","Windows","xsj-dispatch","radeon-r9700"],"test_runner":["self-hosted","Windows","xsj-dispatch","radeon-r9700"]}]' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          def fail(message):
+              print(f"::error::runner_matrix: {message}")
+              sys.exit(1)
+
+          try:
+              legs = json.loads(os.environ["RUNNER_MATRIX"])
+          except json.JSONDecodeError as exc:
+              fail(f"not valid JSON ({exc})")
+          if not isinstance(legs, list) or not 1 <= len(legs) <= 4:
+              fail("must be an array of 1 to 4 legs")
+          for leg in legs:
+              if not isinstance(leg, dict) or set(leg) != {"name", "suffix", "build_runner", "test_runner"}:
+                  fail("every leg needs exactly: name, suffix, build_runner, test_runner")
+              if not isinstance(leg["name"], str) or not re.fullmatch(r"[a-z0-9-]+", leg["name"]):
+                  fail("name must be lowercase letters, digits and dashes")
+              if not isinstance(leg["suffix"], str) or not re.fullmatch(r"(-[a-z0-9-]+)?", leg["suffix"]):
+                  fail("suffix must be empty, or a dash followed by lowercase letters, digits and dashes")
+              for key in ("build_runner", "test_runner"):
+                  labels = leg[key]
+                  if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x for x in labels):
+                      fail(f"{key} must be a non-empty array of runner labels")
+          if len({leg["suffix"] for leg in legs}) != len(legs) or len({leg["name"] for leg in legs}) != len(legs):
+              fail("names and suffixes must be different in every leg")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write("runner_matrix=" + json.dumps(legs, separators=(",", ":")) + "\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("### Runner legs\n" + "".join(f"- {leg['name']}\n" for leg in legs))
+          PY
+
       - name: Resolve the PyTorch SHA
         id: sha
         env:
@@ -164,8 +210,14 @@ jobs:
           echo "\`${PYTORCH_REPOSITORY}@${SHA}\`" >> "$GITHUB_STEP_SUMMARY"
 
   build:
-    name: Build
+    name: Build (${{ matrix.runner.name }})
     needs: resolve-sha
+    # One job per leg of the runner matrix (one leg unless a manual run gives more). A leg that fails
+    # does not cancel the others.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.resolve-sha.outputs.runner_matrix) }}
     uses: ./.github/workflows/_windows-pytorch-rocm-build.yml
     with:
       pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
@@ -175,21 +227,30 @@ jobs:
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       max_jobs: ${{ inputs.max_jobs || '8' }}
-      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
+      runner_labels: ${{ toJSON(matrix.runner.build_runner) }}
+      artifact_suffix: ${{ matrix.runner.suffix }}
 
   test:
-    name: Test
+    name: Test (${{ matrix.runner.name }})
     needs: [resolve-sha, build]
+    # The same legs as the build. `needs: build` waits for every build leg, and the tests run when all of
+    # them succeeded.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(needs.resolve-sha.outputs.runner_matrix) }}
     uses: ./.github/workflows/_windows-pytorch-rocm-test.yml
     with:
       pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
       pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
-      artifact_name: ${{ needs.build.outputs.artifact-name }}
+      # The name that the build leg gave its wheel: needs.build.outputs cannot name one leg of a matrix.
+      artifact_name: pytorch-rocm-windows-wheels-py${{ inputs.python_version || '3.12' }}${{ matrix.runner.suffix }}
+      artifact_suffix: ${{ matrix.runner.suffix }}
       rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
       python_version: ${{ inputs.python_version || '3.12' }}
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
-      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
+      runner_labels: ${{ toJSON(matrix.runner.test_runner) }}
 
   report-build-start:
     name: Report the build start to CRCR

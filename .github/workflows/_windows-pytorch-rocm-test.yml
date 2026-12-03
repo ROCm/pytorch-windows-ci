@@ -18,7 +18,7 @@
 #     (Linux-only, they read /proc/self/maps), and TestCuda::test_fixed_cuda_assert_async, which
 #     hangs until the 900 s timeout, three times (about 45 minutes), because device-side asserts
 #     do not reach the host on Windows ROCm
-# The reports are uploaded as the artifact test-reports-py<python_version>, and the run summary
+# The reports are uploaded as the artifact test-reports-py<python_version><artifact_suffix>, and the run summary
 # lists the failed tests, the tests that hung and the tests that needed a rerun. The counts and
 # the failed tests are also workflow outputs, for the job that reports to the CRCR relay.
 
@@ -59,6 +59,13 @@ on:
         description: Runner labels as a JSON array.
         required: true
         type: string
+      artifact_suffix:
+        description: >-
+          Appended to the name of the test reports artifact, so that the legs of a runner matrix do not
+          collide. Empty for a single leg. Not required, because an empty value is the normal case.
+        required: false
+        type: string
+        default: ""
 
     outputs:
       test_results:
@@ -356,7 +363,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-reports-py${{ inputs.python_version }}
+          name: test-reports-py${{ inputs.python_version }}${{ inputs.artifact_suffix }}
           path: ${{ env.TEST_SOURCE_DIR }}/test/test-reports/
           if-no-files-found: ignore
           retention-days: 14
