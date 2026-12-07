@@ -204,7 +204,7 @@ jobs:
       id-token: write
     steps:
       - name: Send in_progress for the build to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@a86fef8c85c957eaeed358405106ef87aa79c3e7 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@5c5f759d6a5740dedfe9af5f558084c206d998a6 # main
         with:
           status: in_progress
           job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
@@ -222,7 +222,7 @@ jobs:
       id-token: write
     steps:
       - name: Send in_progress for the test to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@a86fef8c85c957eaeed358405106ef87aa79c3e7 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@5c5f759d6a5740dedfe9af5f558084c206d998a6 # main
         with:
           status: in_progress
           job-name: ${{ format('win-rocm-py{0} / test', inputs.python_version || '3.12') }}
@@ -246,7 +246,7 @@ jobs:
       id-token: write
     steps:
       - name: Send the build result to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@a86fef8c85c957eaeed358405106ef87aa79c3e7 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@5c5f759d6a5740dedfe9af5f558084c206d998a6 # main
         with:
           status: completed
           conclusion: ${{ needs.build.result }}
@@ -274,7 +274,7 @@ jobs:
       id-token: write
     steps:
       - name: Send the test result to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@a86fef8c85c957eaeed358405106ef87aa79c3e7 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@5c5f759d6a5740dedfe9af5f558084c206d998a6 # main
         with:
           status: completed
           conclusion: ${{ needs.test.result }}
