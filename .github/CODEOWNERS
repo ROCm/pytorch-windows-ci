@@ -1,5 +1,4 @@
 # Learn about CODEOWNERS file format:
 #   https://help.github.com/en/articles/about-code-owners
 
-*   @jithunnair-amd
-*   @pablo-garay
+*   @jithunnair-amd @pablo-garay
