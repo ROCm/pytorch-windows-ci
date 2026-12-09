@@ -6,23 +6,15 @@
 # Decides what to build and calls the reusable build workflow (_windows-pytorch-rocm-build.yml)
 # with it, then calls the reusable test workflow (_windows-pytorch-rocm-test.yml) with the wheel
 # that the build uploaded.
-#   - cron: builds the tip of main of pytorch/pytorch when the run starts, every 3 hours: at
-#     01:30, 04:30, 10:30, 13:30, 16:30, 19:30 and 22:30 UTC. The 10:30 run is the nightly run
-#     (the first run after PyTorch updates its own nightly branch at 08:00 UTC); it is the one
-#     that reports to CRCR, once the reporting jobs are added, and it has its own cron entry.
-#     Why these times: the infrastructure team traced the lost runners to Windows Update on the
-#     runner VMs, which restarts the machine and kills the job on it ("the runner lost
-#     communication with the server"). Every build that was running at about 09:15 to 09:30 UTC
-#     was lost (2026-11-20 to 2026-11-24, five builds that had run for about 50 minutes), and
-#     builds at other times finished. So no scheduled run is running between about 07:30 and
-#     10:00 UTC: a run takes about 75 minutes to build, and the last run before the gap starts at
-#     04:30. Once the infrastructure team has fixed the update window, the gap can be filled
-#     again. Pull request (CRCR) and manual runs cannot be scheduled and are lost when they run
-#     into that window.
+#   - cron: builds the tip of main of pytorch/pytorch when the run starts, 4 times a day, 5 hours
+#     apart: at 10:30, 15:30, 20:30 and 01:30 UTC. The 10:30 run is the nightly run (the first run
+#     after PyTorch updates its own nightly branch at 08:00 UTC); it is the one that reports to
+#     CRCR, and it has its own cron entry. If a run is still going when the next one starts,
+#     the newer run cancels it (see `concurrency` below).
 #     The test job runs the `inductor` test config in `num_test_shards` shards (8 by default),
 #     each about 2 to 3 hours of tests on one runner. With 3 runners a run takes longer than the
-#     3 hours between two cron runs, and a run that is still going (or still waiting for a
-#     runner) when the next one starts is cancelled by the newer run (see `concurrency` below).
+#     5 hours between two cron runs, so a run that is still going (or still waiting for a
+#     runner) when the next one starts is cancelled by the newer run.
 #   - manual (workflow_dispatch): builds the commit in the `sha` input, the tip of the branch (or
 #     the tag) given there instead of a SHA, or the tip of the default branch of the chosen
 #     repository (main for pytorch/pytorch, develop for ROCm/pytorch) when it is empty. A branch
@@ -100,8 +92,16 @@ on:
         description: Runner labels as a JSON array.
         type: string
         default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
+      run_devlab:
+        description: Also build and test on the DevLab dispatch runners.
+        type: boolean
+        default: true
+      devlab_runner_labels:
+        description: Runner labels of the DevLab dispatch runners, as a JSON array.
+        type: string
+        default: '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]'
       num_test_shards:
-        description: Number of test jobs to split the inductor test config into (1 to 16).
+        description: Number of test jobs to split the inductor test config into (1 to 16), in each chain.
         type: string
         default: "8"
 
@@ -258,6 +258,7 @@ jobs:
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.devlab_runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
+      num_test_shards: ${{ inputs.num_test_shards || '8' }}
       artifact_suffix: -devlab
 
   report-build-start:
