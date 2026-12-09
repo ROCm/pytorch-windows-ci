@@ -12,7 +12,7 @@ How it fits together:
 
 - **Scheduled and on demand.** The top-level workflow builds the tip of `main` of `pytorch/pytorch` several times a day, then tests the wheel. A manual run can build any upstream commit by entering its SHA. This path needs neither the CRCR GitHub App nor an allowlist entry.
 - **From upstream pull requests.** The CRCR integration forwards upstream pull request events to this repository through `repository_dispatch`. Pull requests opt in to CI by carrying the `ciflow/crcr/rocm-windows-ci` label.
-- **Reporting.** The workflow sends the build and test results to the CRCR relay. The relay accepts them but ignores them at trust level L1.
+- **Reporting.** The workflow sends the build result to the CRCR relay (the test result is not reported for now). The relay accepts it but ignores it at trust level L1.
 - **Trust level.** The repository is at CRCR level L1: events are forwarded here, and nothing is shown on the PyTorch HUD. From level L2 on, the results appear on the HUD page of this repository.
 
 ## Status
@@ -21,7 +21,7 @@ Project Status: Active Development
 
 - The build job builds the PyTorch wheel on the Windows runners against ROCm 10.1.0 from the stable package index.
 - The test job installs the wheel and runs the `test_torch`, `test_cuda`, `test_autograd`, `test_unary_ufuncs` and `test_binary_ufuncs` suites. There is no skip list: tests that cannot pass on Windows are to be skipped upstream, so the job fails while they fail. The run summary lists the failed and hung tests.
-- The workflow reports the build and test results to the CRCR relay. Level L2 has not been requested yet.
+- The workflow reports the build result to the CRCR relay, not the test result. Level L2 has not been requested yet.
 - Known issues:
   - Runners sometimes lose their connection to GitHub during a job ("The self-hosted runner lost communication with the server"). The infrastructure team is investigating.
   - CMake is kept below version 4.5 in `build_pytorch_rocm.py`, because newer versions stop the HIP configure step with "mixed frontend variants" (see [ROCm/TheRock#10421](https://github.com/ROCm/TheRock/issues/10421)).
@@ -74,7 +74,7 @@ The workflows are in `.github/workflows/`:
 
 | Workflow                          | Purpose                                                                                                       | Trigger                                                                                                     |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `windows-pytorch-rocm.yml`        | Top-level workflow: resolves the PyTorch commit, builds the wheel, tests it, and reports the results to CRCR  | Schedule, manually, or `repository_dispatch` for pull requests with the label `ciflow/crcr/rocm-windows-ci` |
+| `windows-pytorch-rocm.yml`        | Top-level workflow: resolves the PyTorch commit, builds the wheel, tests it, and reports the build to CRCR    | Schedule, manually, or `repository_dispatch` for pull requests with the label `ciflow/crcr/rocm-windows-ci` |
 | `_windows-pytorch-rocm-build.yml` | Reusable workflow that builds the PyTorch wheel with ROCm and uploads it as an artifact                       | Called by `windows-pytorch-rocm.yml`                                                                        |
 | `_windows-pytorch-rocm-test.yml`  | Reusable workflow that installs the wheel on a new machine, runs the test suites and uploads the test reports | Called by `windows-pytorch-rocm.yml`                                                                        |
 | `crcr-hello-world.yml`            | Prints the CRCR pull request events this repository receives, to check the relay connection                   | `repository_dispatch`, for pull requests with the label `ciflow/crcr/rocm-windows-ci`                       |
