@@ -23,9 +23,9 @@
 #   - the test files come from the same commit as the wheel (pytorch_ref); the job stops if the
 #     wheel reports another commit
 #   - triton-windows is installed from PyPI at the version the commit names in
-#     .ci/docker/triton_windows_version.txt (`triton-windows~=<version>`, the requirement that
-#     .ci/pytorch/binary_populate_env.sh gives the Windows ROCm wheels). A commit without the file
-#     gets no Triton, and its GPU Inductor tests fail or skip
+#     .github/ci_commit_pins/triton_windows_version.txt (`triton-windows~=<version>`, the
+#     requirement that .ci/pytorch/binary_populate_env.sh gives the Windows ROCm wheels). A commit
+#     without the file gets no Triton, and its GPU Inductor tests fail or skip
 #   - CI is unset for the tests, and the CI behaviour that matters is turned on by hand: on Windows
 #     with CI set, test_torchinductor_opinfo, test_aot_inductor and 9 other Inductor test files
 #     exit at import without running a test (`if IS_WINDOWS and IS_CI:`). run_test.py downloads
@@ -254,15 +254,15 @@ jobs:
           # experiment). redis 7.1.0 does not have the line.
           python -m pip install "redis==7.1.0"
           # Triton for Inductor's GPU code: the requirement that binary_populate_env.sh puts on the
-          # Windows ROCm wheels (triton-windows~=<.ci/docker/triton_windows_version.txt>). This
-          # build does not go through that script, so the wheel does not pull it in.
-          TRITON_WINDOWS_VERSION_FILE="${TEST_SOURCE_DIR}/.ci/docker/triton_windows_version.txt"
+          # Windows ROCm wheels (triton-windows~=<.github/ci_commit_pins/triton_windows_version.txt>).
+          # This build does not go through that script, so the wheel does not pull it in.
+          TRITON_WINDOWS_VERSION_FILE="${TEST_SOURCE_DIR}/.github/ci_commit_pins/triton_windows_version.txt"
           if [ -f "${TRITON_WINDOWS_VERSION_FILE}" ]; then
             TRITON_WINDOWS_VERSION="$(tr -d '[:space:]' < "${TRITON_WINDOWS_VERSION_FILE}")"
             python -m pip install "triton-windows~=${TRITON_WINDOWS_VERSION}"
             python -c "import triton; print('triton', triton.__version__, triton.__file__)"
           else
-            echo "::warning::${PYTORCH_REPOSITORY}@${PYTORCH_REF} has no .ci/docker/triton_windows_version.txt: triton-windows is not installed, and Inductor has no GPU backend"
+            echo "::warning::${PYTORCH_REPOSITORY}@${PYTORCH_REF} has no .github/ci_commit_pins/triton_windows_version.txt: triton-windows is not installed, and Inductor has no GPU backend"
           fi
 
       - name: GPU smoke check
