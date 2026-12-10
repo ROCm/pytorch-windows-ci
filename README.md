@@ -84,7 +84,7 @@ The workflows are in `.github/workflows/`:
 
 To build a specific upstream commit, open the **Actions** tab, choose `windows-pytorch-rocm.yml`, select **Run workflow**, and enter the 40-character commit SHA in the `sha` input. Leave it empty to build the tip of the default branch of the chosen repository. The other inputs set the repository (`pytorch/pytorch` or `ROCm/pytorch`), the GPU targets, the Python and ROCm versions, the package index, the number of parallel compile jobs, and the runner labels. A manual run does not report to CRCR.
 
-Every run builds and tests on two sets of runners, `xsj-dispatch` and DevLab dispatch, in two chains of jobs that do not wait for each other (`Build` and `Test`, and `Build (DevLab)` and `Test (DevLab)`). Only the `xsj-dispatch` chain is reported to CRCR. Set `run_devlab` to false in a manual run to skip the DevLab chain.
+The build and the test run on the DevLab dispatch runners. A manual run can use other runners through the `runner_labels` input.
 
 The test job uploads its reports as the artifact `test-reports-py3.12`, and its run summary lists the failed and hung tests.
 
