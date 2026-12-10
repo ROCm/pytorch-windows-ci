@@ -29,14 +29,11 @@
 # test workflow.
 # A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
 # only (workflow_dispatch can be pointed at another branch once the workflow is on main).
-# The xsj build job reports itself to the CRCR relay (`crcr_report: true`); the test is not reported for
-# now. For a CRCR pull request event, the build is reported twice, as the relay requires: `in_progress`
-# when it starts and `completed` when it ends (the relay rejects a `completed` that has no `in_progress`
-# before it). Both must come from the build job itself: HUD keys a job's row by the check run of the job
-# that sends the report, so reports sent from two jobs land on two rows that the HUD summary never counts.
-# The nightly run (the cron entry at 10:30 UTC, the one that reports) sends `completed` only, which is all
-# the relay accepts for a nightly run; manual runs and the other cron runs report nothing. The relay shows
-# the reports on the HUD page of this repository from trust level L2 on; at L1 it accepts and ignores them.
+# The build result is reported to the CRCR relay by the `report-build` job, which runs on a GitHub-hosted
+# runner so that the build job (which runs the pull request's code) never gets the token. For a CRCR pull
+# request event it sends `in_progress`, waits for the build job and sends `completed`; both reports must
+# come from the same job, because HUD keys a row by the job that sends it. The nightly run sends
+# `completed` only. Manual runs and the other cron runs report nothing. The test is not reported for now.
 
 name: Windows PyTorch ROCm
 
@@ -180,12 +177,7 @@ jobs:
     name: Build
     needs: resolve-sha
     uses: ./.github/workflows/_windows-pytorch-rocm-build.yml
-    # id-token: write lets the build job mint the OIDC token that authenticates its CRCR reports.
-    permissions:
-      contents: read
-      id-token: write
     with:
-      crcr_report: true
       pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
       pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
       rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
@@ -242,3 +234,60 @@ jobs:
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.devlab_runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
       artifact_suffix: -devlab
+
+  report-build:
+    name: Report the build to CRCR
+    needs: resolve-sha
+    # A CRCR pull request event and the nightly run (the cron entry at 10:30 UTC) only, and only when the
+    # pull request is built (resolve-sha ran). Starts next to the build, so `in_progress` goes out when
+    # the build is queued, then waits for the build job and reports its result.
+    if: >-
+      needs.resolve-sha.result == 'success' &&
+      (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
+    runs-on: ubuntu-latest
+    # The longest a GitHub-hosted job can run.
+    timeout-minutes: 360
+    # Only this job can mint the OIDC token that authenticates it to the relay; the build job, which runs
+    # the pull request's code, cannot. `actions: read` is for reading the build job's status.
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - name: Send in_progress for the build to the relay
+        # The nightly run sends `completed` only.
+        if: github.event_name == 'repository_dispatch'
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
+        with:
+          status: in_progress
+          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
+
+      - name: Wait for the build job to finish
+        id: build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          JOBS_URL: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs?per_page=100
+        run: |
+          set -uo pipefail
+          # The build job is the reusable workflow called by the job named `Build`.
+          while true; do
+            job=$(gh api "${JOBS_URL}" --jq '[.jobs[] | select(.name | startswith("Build / "))][0] // empty' || true)
+            if [ -n "${job}" ] && [ "$(jq -r '.status' <<< "${job}")" = "completed" ]; then
+              conclusion=$(jq -r '.conclusion' <<< "${job}")
+              echo "Build job finished: ${conclusion}"
+              echo "conclusion=${conclusion}" >> "$GITHUB_OUTPUT"
+              break
+            fi
+            sleep 60
+          done
+
+      - name: Send the build result to the relay
+        # `always()` so that a cancelled run (or this job timing out) is reported too.
+        if: always()
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
+        with:
+          status: completed
+          conclusion: ${{ steps.build.outputs.conclusion || 'cancelled' }}
+          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
+          # The nightly run is not a pull request event: it names the commit of main it built.
+          event-type: ${{ github.event_name == 'schedule' && 'nightly' || '' }}
+          delivery-id: ${{ github.event_name == 'schedule' && needs.resolve-sha.outputs.sha || '' }}
