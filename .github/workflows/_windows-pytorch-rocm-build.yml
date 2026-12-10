@@ -14,10 +14,6 @@
 #     in `python -m build --wheel --no-isolation`
 # The wheel is uploaded as the artifact named by the output `artifact-name`, with `artifact_suffix`
 # (empty by default) appended to the name.
-# With `crcr_report`, the build job reports itself to the CRCR relay: `in_progress` near its start and
-# `completed` as its last step, for a CRCR pull request event, and `completed` only for the nightly run.
-# Both reports must come from this job: HUD keys a job's row by the check run of the job that sends the
-# report, so reports sent from two different jobs land on two rows and neither is counted.
 
 name: Windows PyTorch ROCm build (reusable)
 
@@ -63,20 +59,13 @@ on:
         required: false
         type: string
         default: ""
-      crcr_report:
-        description: >-
-          Report this build to the CRCR relay (a CRCR pull request event and the nightly run only). The
-          caller must grant `id-token: write`.
-        required: false
-        type: boolean
-        default: false
     outputs:
       artifact-name:
         description: Name of the artifact that holds the wheel.
         value: ${{ jobs.build.outputs.artifact-name }}
 
-# No `permissions:` here: a called workflow can only lower what its caller grants, so each calling job
-# sets them (`contents: read`, plus `id-token: write` for the build that reports to CRCR).
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -138,34 +127,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ env.PYTHON_VERSION }}
-
-      # The callback action runs `python3`, which setup-python does not provide on Windows, and its
-      # script calls `curl --fail-with-body` (curl 7.76 or later). Runs for every build of the
-      # reporting leg, manual runs included, so a manual run shows whether the reports would work.
-      - name: Prepare the CRCR callback (python3, curl)
-        if: inputs.crcr_report
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          PYDIR=$(cygpath -u "${pythonLocation}")
-          [ -f "${PYDIR}/python3.exe" ] || cp "${PYDIR}/python.exe" "${PYDIR}/python3.exe"
-          # The same lookups as the action: python3 from bash, then curl from Python.
-          python3 - <<'EOF'
-          import subprocess, sys
-          print("python3:", sys.executable)
-          subprocess.run(["curl", "--version"], check=True)
-          h = subprocess.run(["curl", "--help", "all"], capture_output=True, text=True).stdout
-          sys.exit(0 if "--fail-with-body" in h else "curl has no --fail-with-body (needs 7.76 or later)")
-          EOF
-
-      - name: Report the build start to CRCR
-        if: inputs.crcr_report && github.event_name == 'repository_dispatch'
-        # A relay problem must never fail the build.
-        continue-on-error: true
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
-        with:
-          status: in_progress
-          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version) }}
 
       # PyTorch's Gloo (torch.distributed) needs libuv on Windows. Built from a fixed
       # version, whatever PyTorch ref is built; the build script copies uv.dll into torch/lib.
@@ -280,19 +241,3 @@ jobs:
           path: ${{ env.PACKAGE_DIST_DIR }}
           if-no-files-found: error
           retention-days: 14
-
-      # Last step. `always()` so that a failed or cancelled build is reported too. The nightly run is the
-      # cron entry at 10:30 UTC (one report a day, for one commit of main); it is not a pull request
-      # event, so it names the commit it built.
-      - name: Report the build result to CRCR
-        if: >-
-          always() && inputs.crcr_report &&
-          (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
-        continue-on-error: true
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
-        with:
-          status: completed
-          conclusion: ${{ job.status }}
-          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version) }}
-          event-type: ${{ github.event_name == 'schedule' && 'nightly' || '' }}
-          delivery-id: ${{ github.event_name == 'schedule' && inputs.pytorch_ref || '' }}
