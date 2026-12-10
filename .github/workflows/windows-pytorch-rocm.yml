@@ -29,13 +29,14 @@
 # test workflow.
 # A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
 # only (workflow_dispatch can be pointed at another branch once the workflow is on main).
-# The build result is reported to the CRCR relay by jobs of their own, not by the build job. The test is
-# not reported for now (its report jobs are commented out below). For a CRCR pull request event, the build
-# is reported twice, as the relay requires: `in_progress` when it starts and `completed` when it ends (the
-# relay rejects a `completed` that has no `in_progress` before it). The nightly run (the cron entry at
-# 10:30 UTC, the one that reports) sends `completed` only, which is all the relay accepts for a nightly run;
-# manual runs and the other cron runs report nothing. The relay shows the reports on the HUD
-# page of this repository from trust level L2 on; at L1 it accepts them and ignores them.
+# The xsj build job reports itself to the CRCR relay (`crcr_report: true`); the test is not reported for
+# now. For a CRCR pull request event, the build is reported twice, as the relay requires: `in_progress`
+# when it starts and `completed` when it ends (the relay rejects a `completed` that has no `in_progress`
+# before it). Both must come from the build job itself: HUD keys a job's row by the check run of the job
+# that sends the report, so reports sent from two jobs land on two rows that the HUD summary never counts.
+# The nightly run (the cron entry at 10:30 UTC, the one that reports) sends `completed` only, which is all
+# the relay accepts for a nightly run; manual runs and the other cron runs report nothing. The relay shows
+# the reports on the HUD page of this repository from trust level L2 on; at L1 it accepts and ignores them.
 
 name: Windows PyTorch ROCm
 
@@ -179,7 +180,12 @@ jobs:
     name: Build
     needs: resolve-sha
     uses: ./.github/workflows/_windows-pytorch-rocm-build.yml
+    # id-token: write lets the build job mint the OIDC token that authenticates its CRCR reports.
+    permissions:
+      contents: read
+      id-token: write
     with:
+      crcr_report: true
       pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
       pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
       rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
@@ -236,98 +242,3 @@ jobs:
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       runner_labels: ${{ inputs.devlab_runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
       artifact_suffix: -devlab
-
-  report-build-start:
-    name: Report the build start to CRCR
-    needs: resolve-sha
-    # CRCR pull request events only (and only a pull request that is built: resolve-sha ran). Runs next
-    # to the build job, which takes over an hour, so the `completed` report always comes after it.
-    if: github.event_name == 'repository_dispatch' && needs.resolve-sha.result == 'success'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
-    permissions:
-      id-token: write
-    steps:
-      - name: Send in_progress for the build to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@2b24bd3b81934436d84e3780d673aef213df9f86 # main
-        with:
-          status: in_progress
-          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
-
-  # The test is not reported to CRCR for now: only the build is. The two jobs below (the test start and
-  # the test result) are commented out. Uncomment them to report the tests as well.
-  # report-test-start:
-  #   name: Report the test start to CRCR
-  #   needs: [resolve-sha, build]
-  #   # CRCR pull request events only, once the build succeeded (the test job needs its wheel). Runs next to
-  #   # the test job, so the test row starts when the stage is queued.
-  #   if: github.event_name == 'repository_dispatch' && needs.build.result == 'success'
-  #   runs-on: ubuntu-latest
-  #   timeout-minutes: 10
-  #   # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
-  #   permissions:
-  #     id-token: write
-  #   steps:
-  #     - name: Send in_progress for the test to the relay
-  #       uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@2b24bd3b81934436d84e3780d673aef213df9f86 # main
-  #       with:
-  #         status: in_progress
-  #         job-name: ${{ format('win-rocm-py{0} / test', inputs.python_version || '3.12') }}
-
-  report-build:
-    name: Report the build to CRCR
-    needs: [resolve-sha, build, report-build-start]
-    # Terminal job: nothing depends on it, so a relay problem can never skip a build or a test.
-    # `always()` so that a failed or cancelled build is reported too. It reports a CRCR
-    # pull request event (the relay reads the pull request from the event) and the nightly run, and
-    # only when the pull request was actually built (resolve-sha ran: it is open and labeled). The
-    # nightly run is the cron entry at 10:30 UTC: one report a day, for one commit of main. The
-    # relay keys the HUD by commit, so the other cron runs (different commits) are not reported.
-    if: >-
-      always() && needs.resolve-sha.result == 'success' &&
-      (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
-    permissions:
-      id-token: write
-    steps:
-      - name: Send the build result to the relay
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@2b24bd3b81934436d84e3780d673aef213df9f86 # main
-        with:
-          status: completed
-          conclusion: ${{ needs.build.result }}
-          job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version || '3.12') }}
-          # The nightly run is not a pull request event: it names the commit of main it built.
-          event-type: ${{ github.event_name == 'schedule' && 'nightly' || '' }}
-          delivery-id: ${{ github.event_name == 'schedule' && needs.resolve-sha.outputs.sha || '' }}
-
-  # report-test:
-  #   name: Report the tests to CRCR
-  #   needs: [resolve-sha, build, test, report-test-start]
-  #   # Terminal job: nothing depends on it, so a relay problem can never skip a build or a test.
-  #   # `always()` so that a failed or cancelled build or test is reported too. It reports a CRCR
-  #   # pull request event (the relay reads the pull request from the event) and the nightly run, and
-  #   # only when the pull request was actually built (resolve-sha ran: it is open and labeled). The
-  #   # nightly run is the cron entry at 10:30 UTC: one report a day, for one commit of main. The
-  #   # relay keys the HUD by commit, so the other cron runs (different commits) are not reported.
-  #   if: >-
-  #     always() && needs.resolve-sha.result == 'success' && needs.test.result != 'skipped' &&
-  #     (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
-  #   runs-on: ubuntu-latest
-  #   timeout-minutes: 10
-  #   # Only this job gets the permission to mint the OIDC token that authenticates it to the relay.
-  #   permissions:
-  #     id-token: write
-  #   steps:
-  #     - name: Send the test result to the relay
-  #       uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@2b24bd3b81934436d84e3780d673aef213df9f86 # main
-  #       with:
-  #         status: completed
-  #         conclusion: ${{ needs.test.result }}
-  #         job-name: ${{ format('win-rocm-py{0} / test', inputs.python_version || '3.12') }}
-  #         test-results: ${{ needs.test.outputs.test_results }}
-  #         failed-tests-detail: ${{ needs.test.outputs.failed_tests_detail }}
-  #         event-type: ${{ github.event_name == 'schedule' && 'nightly' || '' }}
-  #         delivery-id: ${{ github.event_name == 'schedule' && needs.resolve-sha.outputs.sha || '' }}
