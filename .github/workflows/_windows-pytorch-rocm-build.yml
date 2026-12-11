@@ -154,7 +154,7 @@ jobs:
         if: inputs.crcr_report && github.event_name == 'repository_dispatch'
         # A relay problem must never fail the build.
         continue-on-error: true
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@584b8ea7b066b7db20b4b9e562ef4b567f60b1fc # main
         with:
           status: in_progress
           job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version) }}
@@ -281,7 +281,7 @@ jobs:
           always() && inputs.crcr_report &&
           (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
         continue-on-error: true
-        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@b8c235b95290a9b5a05e832e2c91d4367d4d2204 # main
+        uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@584b8ea7b066b7db20b4b9e562ef4b567f60b1fc # main
         with:
           status: completed
           conclusion: ${{ job.status }}
