@@ -20,16 +20,13 @@
 #     ciflow/crcr/rocm-windows-ci. The label is what allows a pull request's code (which may come
 #     from a fork) to be built on the runners. A newer event for the same pull request cancels
 #     the build in progress.
-# Every run builds and tests on two sets of runners, xsj-dispatch and DevLab dispatch, as two chains of
-# jobs that do not wait for each other: a delay or a failure on one set does not affect the other.
-# The xsj chain (Build, Test) is the one reported to CRCR (its build only, for now); the DevLab chain
-# (Build (DevLab), Test (DevLab)) shows its results in the run only.
+# The build and the test run on the DevLab dispatch runners.
 # The defaults of the settings are given once, in the `with:` of the build job below (cron and
 # CRCR events have no inputs). The wheel is uploaded by the build workflow and installed by the
 # test workflow.
 # A schedule, workflow_dispatch or repository_dispatch workflow runs from the default branch
 # only (workflow_dispatch can be pointed at another branch once the workflow is on main).
-# The xsj build job reports itself to the CRCR relay (`crcr_report: true`); the test is not reported for
+# The build job reports itself to the CRCR relay (`crcr_report: true`); the test is not reported for
 # now. For a CRCR pull request event, the build is reported twice, as the relay requires: `in_progress`
 # when it starts and `completed` when it ends (the relay rejects a `completed` that has no `in_progress`
 # before it). Both must come from the build job itself: HUD keys a job's row by the check run of the job
@@ -86,14 +83,6 @@ on:
         default: "8"
       runner_labels:
         description: Runner labels as a JSON array.
-        type: string
-        default: '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]'
-      run_devlab:
-        description: Also build and test on the DevLab dispatch runners.
-        type: boolean
-        default: true
-      devlab_runner_labels:
-        description: Runner labels of the DevLab dispatch runners, as a JSON array.
         type: string
         default: '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]'
 
@@ -193,7 +182,7 @@ jobs:
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
       max_jobs: ${{ inputs.max_jobs || '8' }}
-      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
+      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
 
   test:
     name: Test
@@ -207,38 +196,4 @@ jobs:
       python_version: ${{ inputs.python_version || '3.12' }}
       rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
       rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
-      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","xsj-dispatch","radeon-r9700"]' }}
-
-  build-devlab:
-    name: Build (DevLab)
-    needs: resolve-sha
-    # Cron and CRCR events have no inputs and always run it.
-    if: github.event_name != 'workflow_dispatch' || inputs.run_devlab
-    uses: ./.github/workflows/_windows-pytorch-rocm-build.yml
-    with:
-      pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
-      pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
-      rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
-      python_version: ${{ inputs.python_version || '3.12' }}
-      rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
-      rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
-      max_jobs: ${{ inputs.max_jobs || '8' }}
-      runner_labels: ${{ inputs.devlab_runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
-      # Keeps the wheel artifact apart from the one of the xsj chain.
-      artifact_suffix: -devlab
-
-  test-devlab:
-    name: Test (DevLab)
-    # Waits only for the DevLab build, not for the xsj build.
-    needs: [resolve-sha, build-devlab]
-    uses: ./.github/workflows/_windows-pytorch-rocm-test.yml
-    with:
-      pytorch_repository: ${{ needs.resolve-sha.outputs.repository }}
-      pytorch_ref: ${{ needs.resolve-sha.outputs.sha }}
-      artifact_name: ${{ needs.build-devlab.outputs.artifact-name }}
-      rocm_arch: ${{ inputs.rocm_arch || 'gfx1200;gfx1201' }}
-      python_version: ${{ inputs.python_version || '3.12' }}
-      rocm_version: ${{ inputs.rocm_version || '10.1.0' }}
-      rocm_index_url: ${{ inputs.rocm_index_url || 'https://stable.repo.amd.com/rocm/whl-next/' }}
-      runner_labels: ${{ inputs.devlab_runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
-      artifact_suffix: -devlab
+      runner_labels: ${{ inputs.runner_labels || '["self-hosted","Windows","devlab-dispatch","radeon-r9700"]' }}
