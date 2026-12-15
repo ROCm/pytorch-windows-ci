@@ -274,12 +274,12 @@ jobs:
           retention-days: 14
 
       # Last step. `always()` so that a failed or cancelled build is reported too. The nightly run is the
-      # cron entry at 10:30 UTC (one report a day, for one commit of main); it is not a pull request
+      # cron entry at 15:30 UTC (one report a day, for one commit of main); it is not a pull request
       # event, so it names the commit it built.
       - name: Report the build result to CRCR
         if: >-
           always() && inputs.crcr_report &&
-          (github.event_name == 'repository_dispatch' || github.event.schedule == '30 10 * * *')
+          (github.event_name == 'repository_dispatch' || github.event.schedule == '30 15 * * *')
         continue-on-error: true
         uses: pytorch/test-infra/.github/actions/cross-repo-ci-relay-callback@0957fcba35840fb9e6d8ff2823ecf0ec02b7c905 # main
         with:
