@@ -286,5 +286,5 @@ jobs:
           status: completed
           conclusion: ${{ job.status }}
           job-name: ${{ format('win-rocm-py{0} / build', inputs.python_version) }}
-          event-type: ${{ github.event_name == 'schedule' && 'nightly' || '' }}
+          event-type: ${{ github.event_name == 'schedule' && 'periodic' || '' }}
           delivery-id: ${{ github.event_name == 'schedule' && inputs.pytorch_ref || '' }}
